@@ -1,0 +1,53 @@
+import { defineSettings } from "@getpaseo/plugin";
+import type { PluginSettings } from "@getpaseo/plugin/server";
+import { z } from "zod";
+
+export const dispatchSettingsSchema = z.strictObject({
+  disableTopLevelMagentSubagents: z.boolean().default(false),
+  blockedModelPrefixes: z.array(z.string().min(1)).default(["meituan-codex/", "sub2api/"]),
+});
+
+export type DispatchSettings = z.output<typeof dispatchSettingsSchema>;
+
+export const dispatchSettings = defineSettings({
+  id: "dispatch",
+  scope: "host",
+  version: 1,
+  schema: dispatchSettingsSchema,
+});
+
+export async function readDispatchSettings(
+  settings: PluginSettings<typeof dispatchSettingsSchema>,
+): Promise<DispatchSettings> {
+  try {
+    const state = await settings.read();
+    if (state.status === "ready") return state.values;
+    console.error("[paseo-profile-dispatch] 设置无效，使用默认值", state.error);
+  } catch (error) {
+    console.error("[paseo-profile-dispatch] 设置读取失败，使用默认值", error);
+  }
+  return dispatchSettingsSchema.parse({});
+}
+
+export async function readOpenSettings(
+  readSettings: () => Promise<DispatchSettings>,
+  timeoutMs = 2000,
+): Promise<DispatchSettings> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      readSettings(),
+      new Promise<DispatchSettings>((resolve) => {
+        timer = setTimeout(() => {
+          console.warn(`[paseo-profile-dispatch] 会话设置读取超过 ${timeoutMs} 毫秒，使用默认值`);
+          resolve(dispatchSettingsSchema.parse({}));
+        }, timeoutMs);
+      }),
+    ]);
+  } catch (error) {
+    console.warn("[paseo-profile-dispatch] 会话设置读取失败，使用默认值", error);
+    return dispatchSettingsSchema.parse({});
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
