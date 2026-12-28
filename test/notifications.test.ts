@@ -176,6 +176,7 @@ test("未汇报最终状态时仅发一次 close；无 turnId 不读取 timeline
   const h = harness();
   await Promise.all([h.run("agent.close.after", { agent }), h.run("agent.close.after", { agent })]);
   assert.equal(h.sent.length, 1);
+  assert.deepEqual(h.sent[0].options, { activeTurnBehavior: "queue" });
   const nullTurn = harness();
   await nullTurn.run("agent.turn.after", { agent, turnId: null, outcome: { kind: "canceled", reason: "停止" } });
   assert.equal(nullTurn.timelineReads(), 0);

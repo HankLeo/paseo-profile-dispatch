@@ -10,6 +10,8 @@ const metadataSchema = z.object({
   createdAt: z.string(),
 });
 
+export const CALLBACK_DELIVERY = "queue" as const;
+
 export function getSubscription(agent: PluginHookAgent) {
   const parsed = metadataSchema.safeParse(agent.metadata?.profileDispatch);
   if (!parsed.success || !parsed.data.notifyParentId || agent.parentAgentId !== parsed.data.notifyParentId) return null;
@@ -132,7 +134,7 @@ export function registerParentNotifications(server: PluginServerContext) {
         }
         await paseo.agents.ref(subscription.notifyParentId!).send(
           buildTurnMessage(agent, subscription.profileId, turnId, outcome, reply),
-          { activeTurnBehavior: "queue" },
+          { activeTurnBehavior: CALLBACK_DELIVERY },
         );
         finalReports.claim(agent.id);
       } catch (error) {
@@ -150,7 +152,7 @@ export function registerParentNotifications(server: PluginServerContext) {
       if (!permissions.claim(key)) return;
       try {
         await paseo.agents.ref(subscription.notifyParentId!).send(
-          buildPermissionMessage(agent, subscription.profileId, request), { activeTurnBehavior: "queue" },
+          buildPermissionMessage(agent, subscription.profileId, request), { activeTurnBehavior: CALLBACK_DELIVERY },
         );
       } catch (error) {
         permissions.delete(key);
@@ -165,7 +167,7 @@ export function registerParentNotifications(server: PluginServerContext) {
       if (!subscription || !finalReports.claim(agent.id)) return;
       try {
         await paseo.agents.ref(subscription.notifyParentId!).send(
-          buildCloseMessage(agent, subscription.profileId), { activeTurnBehavior: "queue" },
+          buildCloseMessage(agent, subscription.profileId), { activeTurnBehavior: CALLBACK_DELIVERY },
         );
       } catch (error) {
         finalReports.delete(agent.id);
