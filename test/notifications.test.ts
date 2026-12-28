@@ -75,6 +75,8 @@ function harness(input: HarnessInput = {}) {
   let sendAttempts = 0;
   let failSend = false;
   let failSendsRemaining = 0;
+  let hangSendsRemaining = 0;
+  let sendStarted: (() => void) | undefined;
   let failTimeline = false;
   let timelineGate: Promise<void> | undefined;
 
@@ -90,6 +92,11 @@ function harness(input: HarnessInput = {}) {
     agents: { ref: (agentId: string) => ({
       send: async (message: string, sendOptions: unknown) => {
         sendAttempts += 1;
+        sendStarted?.();
+        if (hangSendsRemaining > 0) {
+          hangSendsRemaining -= 1;
+          return await new Promise<void>(() => {});
+        }
         if (failSend || failSendsRemaining > 0) {
           if (failSendsRemaining > 0) failSendsRemaining -= 1;
           throw new Error("send failed");
@@ -116,6 +123,8 @@ function harness(input: HarnessInput = {}) {
     sendAttempts: () => sendAttempts,
     setFailSend: (value: boolean) => { failSend = value; },
     failNextSends: (count: number) => { failSendsRemaining = count; },
+    hangNextSends: (count: number) => { hangSendsRemaining = count; },
+    setSendStarted: (callback: (() => void) | undefined) => { sendStarted = callback; },
     setFailTimeline: (value: boolean) => { failTimeline = value; },
     setTimelineGate: (value: Promise<void>) => { timelineGate = value; },
     run: (name: string, payload: unknown, signal?: AbortSignal) => handlers.get(name)!(payload, { paseo, signal: signal ?? new AbortController().signal }),
@@ -168,7 +177,7 @@ test("最终回复只取目标 turn 的最后助手文本，安全截断且不�
   assert.equal(truncateText("x😀z", 3), "x…");
 });
 
-test("回调载荷提供 replyStatus/截断字段/精确续读入口与权限处理指引", () => {
+test("回调载荷提供 replyStatus/截断字段/有界摘要续读指引与权限处理指引", () => {
   const completed = parseMessage(buildTurnMessage(agent, "reviewer", "turn", { kind: "completed" }, { status: "ok", text: "x".repeat(5000) }));
   assert.equal(completed.event, "turn.after");
   assert.equal(completed.agentId, "child");
@@ -179,9 +188,13 @@ test("回调载荷提供 replyStatus/截断字段/精确续读入口与权限处
   assert.equal((completed.finalReply as string).length, 3500);
   assert.equal(completed.replyTruncated, true);
   assert.equal(completed.originalLength, 5000);
-  assert.deepEqual(completed.replyRead, { agentId: "child", turnId: "turn", via: "get_agent_activity", maxReplyChars: MAX_REPLY_CHARS });
+  assert.deepEqual(completed.replyRead, { agentId: "child", turnId: "turn", via: "get_agent_activity.summary", maxReplyChars: MAX_REPLY_CHARS });
   assert.match(completed.replyGuidance as string, /agentId=child/);
   assert.match(completed.replyGuidance as string, /turnId=turn/);
+  assert.match(completed.replyGuidance as string, /最近活动摘要/);
+  assert.match(completed.replyGuidance as string, /无 turnId 参数且可能截断/);
+  assert.match(completed.replyGuidance as string, /不能当作精确全文接口/);
+  assert.match(completed.replyGuidance as string, /仍不可得则停止/);
   assert.match(completed.instruction as string, /直接消费/);
   assert.match(completed.instruction as string, /agentId\+turnId/);
   assert.match(completed.instruction as string, /忽略/);
@@ -200,12 +213,16 @@ test("回调载荷提供 replyStatus/截断字段/精确续读入口与权限处
   assert.equal(failed.replyReason, "turn_id_missing");
   assert.equal("finalReply" in failed, false);
   assert.match(failed.replyGuidance as string, /get_agent_activity/);
+  assert.match(failed.replyGuidance as string, /最近活动摘要/);
+  assert.match(failed.replyGuidance as string, /仍无法定位则停止/);
 
   const canceled = parseMessage(buildTurnMessage(agent, "reviewer", "turn", { kind: "canceled", reason: "用户停止" }, { status: "no_reply", text: "", reason: "no_assistant_message" }));
   assert.equal(canceled.reason, "用户停止");
   assert.equal(canceled.replyStatus, "no_reply");
   assert.match(canceled.replyGuidance as string, /replyStatus=no_reply/);
   assert.match(canceled.replyGuidance as string, /get_agent_activity/);
+  assert.match(canceled.replyGuidance as string, /最近活动摘要/);
+  assert.match(canceled.replyGuidance as string, /仍不可得则停止/);
 
   const emptyOk = parseMessage(buildTurnMessage(agent, "reviewer", "turn", { kind: "completed" }, { status: "ok", text: "   " }));
   assert.equal(emptyOk.replyStatus, "no_reply");
@@ -324,7 +341,7 @@ test("目标 turn 跨页且同页混有更新 turn 时不被误判为无回复",
   assert.equal(message.finalReply, "目标跨页最终回复");
 });
 
-test("完整扫描目标 turn 无助手正文时 no_reply 有限退出并给出精确补读指引", async () => {
+test("完整扫描目标 turn 无助手正文时 no_reply 有限退出并给出有界摘要补读指引", async () => {
   const h = harness({
     pages: (_options, call) => {
       const step = call % 3;
@@ -342,11 +359,14 @@ test("完整扫描目标 turn 无助手正文时 no_reply 有限退出并给出�
   assert.equal(message.replyStatus, "no_reply");
   assert.equal(message.replyReason, "no_assistant_message");
   assert.equal("finalReply" in message, false);
-  assert.deepEqual(message.replyRead, { agentId: "child", turnId: "turn", via: "get_agent_activity", maxReplyChars: MAX_REPLY_CHARS });
+  assert.deepEqual(message.replyRead, { agentId: "child", turnId: "turn", via: "get_agent_activity.summary", maxReplyChars: MAX_REPLY_CHARS });
   assert.match(message.replyGuidance as string, /agentId=child/);
   assert.match(message.replyGuidance as string, /turnId=turn/);
   assert.match(message.replyGuidance as string, /replyStatus=no_reply/);
   assert.match(message.replyGuidance as string, /get_agent_activity/);
+  assert.match(message.replyGuidance as string, /最近活动摘要/);
+  assert.match(message.replyGuidance as string, /可能截断/);
+  assert.match(message.replyGuidance as string, /仍不可得则停止/);
   assert.match(message.replyGuidance as string, /不要轮询/);
 });
 
@@ -426,6 +446,8 @@ test("timeline 读取异常有限重试后返回 read_error，并仍回流 faile
   assert.match(message.replyGuidance as string, /turnId=turn/);
   assert.match(message.replyGuidance as string, /replyStatus=read_error/);
   assert.match(message.replyGuidance as string, /get_agent_activity/);
+  assert.match(message.replyGuidance as string, /最近活动摘要/);
+  assert.match(message.replyGuidance as string, /仍不可得则停止/);
   assert.ok(logged.length >= 2);
 });
 
@@ -449,7 +471,7 @@ test("首次读取异常后有限重试恢复，只发送一次完整回复", as
   assert.equal(logged.length, 1);
 });
 
-test("长回复显式截断并给出精确续读入口；正常完整结果无需再查", async () => {
+test("长回复显式截断并给出有界摘要续读指引；正常完整结果无需再查", async () => {
   const longText = "x".repeat(5000);
   const h = harness({ pages: [page([entry("turn", 1, { type: "assistant_message", text: longText })])] });
   await h.run("agent.turn.after", { agent, turnId: "turn", outcome: { kind: "completed" } });
@@ -458,10 +480,12 @@ test("长回复显式截断并给出精确续读入口；正常完整结果无�
   assert.equal(message.replyTruncated, true);
   assert.equal(message.originalLength, 5000);
   assert.equal((message.finalReply as string).length, MAX_REPLY_CHARS);
-  assert.deepEqual(message.replyRead, { agentId: "child", turnId: "turn", via: "get_agent_activity", maxReplyChars: MAX_REPLY_CHARS });
+  assert.deepEqual(message.replyRead, { agentId: "child", turnId: "turn", via: "get_agent_activity.summary", maxReplyChars: MAX_REPLY_CHARS });
   assert.match(message.replyGuidance as string, /agentId=child/);
   assert.match(message.replyGuidance as string, /turnId=turn/);
   assert.match(message.replyGuidance as string, /get_agent_activity/);
+  assert.match(message.replyGuidance as string, /最近活动摘要/);
+  assert.match(message.replyGuidance as string, /仍不可得则停止/);
 
   const custom = harness({
     pages: [page([entry("turn", 1, { type: "assistant_message", text: longText })])],
@@ -586,9 +610,11 @@ test("无 turnId 不读取 timeline，显式返回 missing 引导；turn 后 clo
   assert.equal(message.replyStatus, "missing");
   assert.equal(message.replyReason, "turn_id_missing");
   assert.equal("finalReply" in message, false);
-  assert.deepEqual(message.replyRead, { agentId: "child", turnId: null, via: "get_agent_activity", maxReplyChars: MAX_REPLY_CHARS });
+  assert.deepEqual(message.replyRead, { agentId: "child", turnId: null, via: "get_agent_activity.summary", maxReplyChars: MAX_REPLY_CHARS });
   assert.match(message.replyGuidance as string, /agentId=child/);
   assert.match(message.replyGuidance as string, /get_agent_activity/);
+  assert.match(message.replyGuidance as string, /最近活动摘要/);
+  assert.match(message.replyGuidance as string, /仍无法定位则停止/);
   await h.run("agent.close.after", { agent });
   assert.equal(h.sent.length, 1);
 });
@@ -627,6 +653,50 @@ test("发送失败有限重试一次成功且不重读 timeline；持续失败�
     assert.equal(failed.sent.length, 1);
   }
   assert.ok(logged.length >= 3);
+});
+
+test("悬挂 send 在 deadline 后释放串行队列与去重，超时日志不宣称未送达", async (t) => {
+  const logged: unknown[][] = [];
+  t.mock.method(console, "error", (...args: unknown[]) => { logged.push(args); });
+  const h = harness({
+    pages: () => page([entry("turn", 1, { type: "assistant_message", text: "最终回复" })]),
+    notification: { retry: { attempts: 2, deadlineMs: 25, initialDelayMs: 5, maxDelayMs: 5 } },
+  });
+  h.hangNextSends(1);
+  const turn = h.run("agent.turn.after", { agent, turnId: "turn", outcome: { kind: "completed" } });
+  const close = h.run("agent.close.after", { agent });
+  await Promise.all([turn, close]);
+  assert.equal(h.timelineReads(), 1);
+  assert.equal(h.sendAttempts(), 2);
+  assert.equal(h.sent.length, 1);
+  assert.equal(parseMessage(h.sent[0].message).event, "close.after");
+  assert.ok(logged.length >= 1);
+  const timeoutLog = logged.flat().map((value) => String(value)).join(" ");
+  assert.match(timeoutLog, /deadline exceeded/);
+  assert.match(timeoutLog, /delivery status unknown/);
+  assert.doesNotMatch(timeoutLog, /not delivered|未送达/);
+  await h.run("agent.turn.after", { agent, turnId: "turn", outcome: { kind: "completed" } });
+  assert.equal(h.timelineReads(), 2);
+  assert.equal(h.sent.length, 2);
+  assert.equal(parseMessage(h.sent[1].message).event, "turn.after");
+});
+
+test("cleanup 取消悬挂 send 等待并释放队列，不再发送", async () => {
+  let sendStarted!: () => void;
+  const sendStartedPromise = new Promise<void>((resolve) => { sendStarted = resolve; });
+  const h = harness({
+    pages: () => page([entry("turn", 1, { type: "assistant_message", text: "最终回复" })]),
+    notification: { retry: { attempts: 3, deadlineMs: 10000, initialDelayMs: 5, maxDelayMs: 5 } },
+  });
+  h.hangNextSends(1);
+  h.setSendStarted(sendStarted);
+  const run = h.run("agent.turn.after", { agent, turnId: "turn", outcome: { kind: "completed" } });
+  await sendStartedPromise;
+  h.cleanup();
+  await run;
+  assert.equal(h.handlers.size, 0);
+  assert.equal(h.sent.length, 0);
+  assert.equal(h.sendAttempts(), 1);
 });
 
 test("cleanup 取消进行中的读取与重试等待，不再发送并清空钩子", async () => {
