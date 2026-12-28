@@ -7,7 +7,7 @@ export function createProfileDispatchTool(readSettings: () => Promise<DispatchSe
   return defineAgentTool({
     name: "create_agent_from_profile",
     title: "按 Profile 派发子 Agent",
-    description: "按 daemon 最新 agentProfiles 派发 Worker，保留 Profile 的权限、模型、思考与系统提示配置。先用 list_profiles 阅读 notes 选人；具名 Profile 禁止 custom 覆盖。仅在现有 Profile 无法满足需求时使用 custom，并提供原因；受限额度须用户明确授权。默认绑定父级并订阅插件回调，已订阅时结束当前回合等待回调，不要轮询。subscribe: false 或 detached: true 时未启用自动回调，如需监听请调用 subscribe_agent；detached: true 禁止同时传 subscribe: true。",
+    description: "按 daemon 最新 agentProfiles 派发 Worker，保留 Profile 的权限、模型、思考与系统提示配置。先用 list_profiles 阅读 notes 选人；具名 Profile 禁止 custom 覆盖。仅在现有 Profile 无法满足需求时使用 custom，并提供原因；受限额度须用户明确授权。默认绑定父级并订阅插件回调，已订阅时结束当前回合等待回调，不要轮询。收到回调后直接消费；若同时收到 Paseo 内置子 Agent 通知，按 agentId+turnId/requestId 视为重复事件忽略，不要重复处理或例行补查。subscribe: false 或 detached: true 时未启用自动回调，如需监听请调用 subscribe_agent；detached: true 禁止同时传 subscribe: true。",
     input: dispatchInputSchema,
     async execute(input, context) {
       try {
@@ -76,7 +76,7 @@ export function createProfileDispatchTool(readSettings: () => Promise<DispatchSe
         return {
           structuredContent: result,
           text: `${JSON.stringify(result, null, 2)}\n派发已完成。${shouldNotify
-            ? "已订阅父级回调，回调已注册；结束当前回合等待通知，不要轮询。"
+            ? "已订阅父级回调，回调已注册；结束当前回合等待通知，不要轮询。收到回调后直接消费；同 agentId+turnId 的内置重复通知忽略，正常完整结果无需再查。"
             : "未启用自动回调；如需监听请调用 subscribe_agent，不要轮询。"}`,
         };
       } catch (error) {
