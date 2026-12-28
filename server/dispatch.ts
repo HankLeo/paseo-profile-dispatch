@@ -8,7 +8,7 @@ export function createProfileDispatchTool(readSettings: () => Promise<DispatchSe
   return defineAgentTool({
     name: "create_agent_from_profile",
     title: "按 Profile 派发子 Agent",
-    description: "按 daemon 最新 agentProfiles 派发 Worker，保留 Profile 的权限、模型、思考与系统提示配置。先用 list_profiles 阅读 notes 选人；具名 Profile 禁止 custom 覆盖。仅在现有 Profile 无法满足需求时使用 custom，并提供原因；受限额度须用户明确授权。默认绑定父级并注册插件回调（queue 投递，非 durable subscription；list_agent_subscriptions 可为 0，send_agent_prompt 返回的 subscribed 可为 false）。回调注册后请结束当前回合等待回调，不要轮询。subscribe: false 或 detached: true 时不注册插件回调；如需 durable 通知请调用 subscribe_agent，并避免与插件回调双通道重复通知。detached: true 禁止同时传 subscribe: true。",
+    description: "按 daemon 最新 agentProfiles 派发 Worker，保留 Profile 的权限、模型、思考与系统提示配置。先用 list_profiles 阅读 notes 选人；具名 Profile 禁止 custom 覆盖。仅在现有 Profile 无法满足需求时使用 custom，并提供原因；受限额度须用户明确授权。默认绑定父级并注册插件回调（queue 投递，非 durable subscription；list_agent_subscriptions 可为 0，send_agent_prompt 返回的 subscribed 可为 false）。回调注册后请结束当前回合等待回调，不要轮询。收到回调后直接消费；若同时收到 Paseo 内置子 Agent 通知，按 agentId+turnId/requestId 视为重复事件忽略，不要重复处理或例行补查。subscribe: false 或 detached: true 时不注册插件回调；如需 durable 通知请调用 subscribe_agent，并避免与插件回调双通道重复通知。detached: true 禁止同时传 subscribe: true。",
     input: dispatchInputSchema,
     async execute(input, context) {
       try {
@@ -79,7 +79,7 @@ export function createProfileDispatchTool(readSettings: () => Promise<DispatchSe
         return {
           structuredContent: result,
           text: `${JSON.stringify(result, null, 2)}\n派发已完成。${callbackRegistered
-            ? `已注册插件回调（${CALLBACK_DELIVERY} 投递，非 durable subscription；不会出现在 list_agent_subscriptions 中，send_agent_prompt 也可能返回 subscribed: false）。请结束当前回合等待回调，不要轮询。`
+            ? `已注册插件回调（${CALLBACK_DELIVERY} 投递，非 durable subscription；不会出现在 list_agent_subscriptions 中，send_agent_prompt 也可能返回 subscribed: false）。请结束当前回合等待回调，不要轮询。收到回调后直接消费；若同时收到 Paseo 内置子 Agent 通知，按 agentId+turnId/requestId 视为重复事件忽略，正常完整结果无需再查。`
             : "未注册插件回调；如需 durable 通知请调用 subscribe_agent，并避免与插件回调双通道重复通知，不要轮询。"}`,
         };
       } catch (error) {
