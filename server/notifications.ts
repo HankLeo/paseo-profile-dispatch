@@ -125,7 +125,7 @@ interface ScanResult {
 }
 
 function cancelledError() {
-  return new Error("timeline read cancelled");
+  return new Error("callback operation cancelled");
 }
 
 function withDeadline<T>(
@@ -133,6 +133,7 @@ function withDeadline<T>(
   deadline: number,
   now: () => number,
   signal: AbortSignal,
+  timeoutMessage = "timeline read deadline exceeded",
 ): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     if (signal.aborted) {
@@ -141,7 +142,7 @@ function withDeadline<T>(
     }
     const remaining = deadline - now();
     if (remaining <= 0) {
-      reject(new Error("timeline read deadline exceeded"));
+      reject(new Error(timeoutMessage));
       return;
     }
     let settled = false;
@@ -154,7 +155,7 @@ function withDeadline<T>(
       callback();
     };
     const onAbort = () => finish(() => reject(cancelledError()));
-    timer = setTimeout(() => finish(() => reject(new Error("timeline read deadline exceeded"))), remaining);
+    timer = setTimeout(() => finish(() => reject(new Error(timeoutMessage))), remaining);
     signal.addEventListener("abort", onAbort, { once: true });
     promise.then(
       (value) => finish(() => resolve(value)),
@@ -300,10 +301,13 @@ async function sendWithRetry(
     if (signal.aborted) throw new Error("send cancelled");
     if (attempt > 1 && now() >= deadline) break;
     try {
-      await send();
+      // 超时/取消只释放本次等待、串行队列与去重，不宣称对端未收到：迟到的 RPC 仍可能实际送达，
+      // 依赖前端 agent+turn/request 去重与后续显式重试，而不是超时后在同一轮盲目重发。
+      await withDeadline(send(), deadline, now, signal, "callback send deadline exceeded; delivery status unknown");
       return;
     } catch (error) {
       lastError = error;
+      if (signal.aborted) throw error;
     }
     if (attempt >= retry.attempts) break;
     const remaining = deadline - now();
@@ -333,17 +337,19 @@ function readActivityCall(agentId: string): string {
   return `get_agent_activity({ agentId: ${JSON.stringify(agentId)}, limit: 200 })`;
 }
 
+const SUMMARY_NOTE = "最近活动摘要，无 turnId 参数且可能截断，不能当作精确全文接口";
+
 function buildReplyGuidance(agentId: string, turnId: string | null, status: Exclude<ReplyStatus, "ok">): string {
   if (status === "no_reply") {
-    return `已完整扫描目标 turn（agentId=${agentId}、turnId=${turnId}）但未找到助手正文回复（replyStatus=no_reply，已排除 reasoning、工具与空消息；可能是确实无回复、取消或仅工具执行）。如需复核，仅针对该 agentId+turnId 调用一次 ${readActivityCall(agentId)} 并只确认该 turnId；不要轮询。`;
+    return `已完整扫描目标 turn（agentId=${agentId}、turnId=${turnId}）但未找到助手正文回复（replyStatus=no_reply，已排除 reasoning、工具与空消息；可能是确实无回复、取消或仅工具执行）。如需复核，可仅针对该 agentId 调用一次 ${readActivityCall(agentId)} 获取${SUMMARY_NOTE}，在摘要中按 turnId=${turnId} 过滤确认一次；仍不可得则停止，不要轮询。`;
   }
   if (status === "read_error") {
-    return `timeline 读取失败且已做有限重试（agentId=${agentId}、turnId=${turnId}，replyStatus=read_error）。如需补读，仅针对该 agentId+turnId 调用一次 ${readActivityCall(agentId)}，只取该 turnId 的 assistant_message；不要轮询。`;
+    return `timeline 读取失败且已做有限重试（agentId=${agentId}、turnId=${turnId}，replyStatus=read_error）。如需补读，可仅针对该 agentId 调用一次 ${readActivityCall(agentId)} 获取${SUMMARY_NOTE}，在摘要中按 turnId=${turnId} 过滤 assistant_message 一次；仍不可得则停止，不要轮询。`;
   }
   if (!turnId) {
-    return `未提供 turnId，无法定位目标 turn（agentId=${agentId}，replyStatus=missing）。如需补读，仅针对 agentId=${agentId} 调用一次 ${readActivityCall(agentId)} 查看最近活动；不要轮询。`;
+    return `未提供 turnId，无法定位目标 turn（agentId=${agentId}，replyStatus=missing）。如需补读，可仅针对 agentId=${agentId} 调用一次 ${readActivityCall(agentId)} 获取${SUMMARY_NOTE}；仍无法定位则停止，不要轮询。`;
   }
-  return `在有限分页与有限重试内未读取到目标 turn（agentId=${agentId}、turnId=${turnId}，replyStatus=missing）。如需补读，仅针对该 agentId+turnId 调用一次 ${readActivityCall(agentId)}，只取该 turnId 的 assistant_message；仍不可得则不要循环重试。`;
+  return `在有限分页与有限重试内未读取到目标 turn（agentId=${agentId}、turnId=${turnId}，replyStatus=missing）。如需补读，可仅针对该 agentId 调用一次 ${readActivityCall(agentId)} 获取${SUMMARY_NOTE}，在摘要中按 turnId=${turnId} 过滤 assistant_message 一次；仍不可得则停止，不要循环重试。`;
 }
 
 export function buildTurnMessage(
@@ -380,11 +386,11 @@ export function buildTurnMessage(
           replyRead: {
             agentId: agent.id,
             turnId,
-            via: "get_agent_activity",
+            via: "get_agent_activity.summary",
             maxReplyChars,
           },
           replyGuidance: status === "ok"
-            ? `回复原始长度 ${originalLength} 字符，超过 ${maxReplyChars} 字符预算，已保留前 ${maxReplyChars} 字符（replyTruncated=true）。如需完整正文，仅针对 agentId=${agent.id}、turnId=${turnId} 调用一次 ${readActivityCall(agent.id)}，并只取该 turnId 的 assistant_message；不要轮询或读取其他 turn。`
+            ? `回复原始长度 ${originalLength} 字符，超过 ${maxReplyChars} 字符预算，已保留前 ${maxReplyChars} 字符（replyTruncated=true）。如需补读剩余内容，可仅针对 agentId=${agent.id} 调用一次 ${readActivityCall(agent.id)} 获取${SUMMARY_NOTE}，在摘要中按 turnId=${turnId} 过滤 assistant_message 一次；仍不可得则停止，不要轮询或读取其他 turn。`
             : buildReplyGuidance(agent.id, turnId, status),
         }
       : {}),
