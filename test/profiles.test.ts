@@ -23,6 +23,17 @@ test("严格校验输入必填字段、长度、类型与未知字段", () => {
   assert.equal(dispatchInputSchema.safeParse({ ...input, customOptions: { nested: { allowed: true } } }).success, true);
 });
 
+test("detached 与 subscribe 参数级说明区分插件回调与 durable subscription", () => {
+  const { detached, subscribe } = dispatchInputSchema.shape;
+  assert.match(detached.description ?? "", /默认 false/);
+  assert.match(detached.description ?? "", /插件回调.*queue 投递.*非 durable subscription/);
+  assert.match(detached.description ?? "", /detached: true 时不可传 subscribe: true/);
+  assert.match(subscribe.description ?? "", /默认 true/);
+  assert.match(subscribe.description ?? "", /插件回调.*queue 投递.*非 durable subscription/);
+  assert.match(subscribe.description ?? "", /subscribe_agent/);
+  assert.match(subscribe.description ?? "", /detached: true 时不可传 subscribe: true/);
+});
+
 test("解析 Profile 精确保留模型、只读模式、思考、系统提示与 options", () => {
   assert.deepEqual(resolveProfile(input, config, settings), {
     provider: "magent", model: "glm/model", modeId: "plan", thinkingOptionId: "max",

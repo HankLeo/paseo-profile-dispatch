@@ -7,8 +7,12 @@ export const dispatchInputSchema = z.strictObject({
   title: z.string().min(1).max(60),
   initialPrompt: z.string().min(1),
   workspaceId: z.string().min(1).optional(),
-  detached: z.boolean().optional(),
-  subscribe: z.boolean().optional(),
+  detached: z.boolean().optional().describe(
+    "默认 false。设 true 时不绑定父级且不注册插件回调（插件回调为 queue 投递、非 durable subscription）；detached: true 时不可传 subscribe: true。",
+  ),
+  subscribe: z.boolean().optional().describe(
+    "默认 true（未 detached 时生效）：注册插件回调，以 queue 投递给父 Agent，非 durable subscription；需要 durable 通知请改用 subscribe_agent。detached: true 时不可传 subscribe: true。",
+  ),
   labels: z.record(z.string(), z.string()).optional(),
   customReason: z.string().min(1).optional(),
   customProvider: z.string().min(1).optional(),
