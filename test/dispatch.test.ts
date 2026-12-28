@@ -61,7 +61,7 @@ test("工具映射 Profile，默认保留父子关系、workspace、回调及业
   assert.deepEqual(result.structuredContent, {
     agentId: "child-1", workspaceId: "current-workspace", profileId: "reviewer", provider: "magent",
     model: "glm", modeId: "plan", thinkingOptionId: "max", acpSystemPromptInjected: true,
-    detached: false, subscribed: true,
+    detached: false, callbackRegistered: true, callbackDelivery: "queue", subscribed: true,
   });
   const { options, workspaceId } = h.creations[0];
   assert.equal(workspaceId, "current-workspace");
@@ -76,8 +76,12 @@ test("工具映射 Profile，默认保留父子关系、workspace、回调及业
   assert.equal(metadata.detached, false);
   assert.equal(metadata.profileId, "reviewer");
   assert.ok(!Number.isNaN(Date.parse(metadata.createdAt as string)));
-  assert.match(result.text!, /回调已注册/);
-  assert.match(result.text!, /结束当前回合等待通知，不要轮询/);
+  assert.match(result.text!, /已注册插件回调/);
+  assert.match(result.text!, /queue 投递/);
+  assert.match(result.text!, /非 durable subscription/);
+  assert.match(result.text!, /list_agent_subscriptions/);
+  assert.match(result.text!, /subscribed: false/);
+  assert.match(result.text!, /结束当前回合等待回调，不要轮询/);
 });
 
 test("每次派发刷新 daemon 配置；未知 Profile 返回最新列表，不创建 Agent", async () => {
@@ -107,21 +111,33 @@ test("显式 workspace 优先；无 workspace 使用父 Agent cwd fallback", asy
   assert.equal((result.structuredContent as { workspaceId: string }).workspaceId, "generated-workspace");
 });
 
-test("detached 与 subscribe 默认值、显式覆写均准确记录", async () => {
+test("默认开启、subscribe:false 与 detached 的插件回调状态、queue 投递和兼容字段准确", async () => {
   for (const [detached, subscribe, expected] of [[false, undefined, true], [false, true, true], [true, undefined, false], [false, false, false], [true, false, false]] as const) {
     const h = harness();
     const result = await h.tool.execute({ ...input, detached, ...(subscribe !== undefined ? { subscribe } : {}) }, h.context);
     const options = h.creations[0].options;
     assert.equal("parent" in options, !detached);
     assert.equal((options.metadata!.profileDispatch as Record<string, unknown>).notifyParentId, expected ? parent.id : null);
-    assert.equal((result.structuredContent as { subscribed: boolean }).subscribed, expected);
+    const structured = result.structuredContent as {
+      callbackRegistered: boolean;
+      callbackDelivery: string | null;
+      subscribed: boolean;
+    };
+    assert.equal(structured.callbackRegistered, expected);
+    assert.equal(structured.callbackDelivery, expected ? "queue" : null);
+    assert.equal(structured.subscribed, expected);
     if (expected) {
-      assert.match(result.text!, /已订阅父级回调/);
-      assert.match(result.text!, /结束当前回合等待通知/);
+      assert.match(result.text!, /已注册插件回调/);
+      assert.match(result.text!, /queue 投递/);
+      assert.match(result.text!, /结束当前回合等待回调/);
+      assert.match(result.text!, /不要轮询/);
+      assert.doesNotMatch(result.text!, /已订阅父级回调/);
     } else {
-      assert.match(result.text!, /未启用自动回调/);
-      assert.match(result.text!, /如需监听请调用 subscribe_agent/);
+      assert.match(result.text!, /未注册插件回调/);
+      assert.match(result.text!, /如需 durable 通知请调用 subscribe_agent/);
+      assert.match(result.text!, /不要轮询/);
       assert.doesNotMatch(result.text!, /结束当前回合/);
+      assert.doesNotMatch(result.text!, /已订阅父级回调/);
     }
   }
 });
@@ -130,18 +146,25 @@ test("detached 与显式 subscribe: true 冲突时拒绝派发，不读取配置
   const h = harness();
   const result = await h.tool.execute({ ...input, detached: true, subscribe: true }, h.context);
   assert.equal(result.isError, true);
-  assert.match(result.text!, /detached 子 Agent 无父级绑定，无法启用插件回调/);
+  assert.match(result.text!, /detached 子 Agent 无父级绑定，无法注册插件回调/);
   assert.match(result.text!, /detached: false/);
+  assert.match(result.text!, /durable 订阅通知/);
   assert.match(result.text!, /subscribe_agent/);
   assert.equal(h.getCalls(), 0);
   assert.equal(h.creations.length, 0);
   assert.equal(result.structuredContent, undefined);
 });
 
-test("工具描述分别指导已订阅等待回调和未订阅调用 subscribe_agent", () => {
+test("工具描述区分插件回调与 durable subscription 并指导等待或改用 subscribe_agent", () => {
   const h = harness();
-  assert.match(h.tool.description, /已订阅时结束当前回合等待回调/);
-  assert.match(h.tool.description, /subscribe: false 或 detached: true 时未启用自动回调，如需监听请调用 subscribe_agent/);
+  assert.match(h.tool.description, /插件回调/);
+  assert.match(h.tool.description, /非 durable subscription/);
+  assert.match(h.tool.description, /list_agent_subscriptions/);
+  assert.match(h.tool.description, /subscribed 可为 false/);
+  assert.match(h.tool.description, /结束当前回合等待回调/);
+  assert.match(h.tool.description, /subscribe: false 或 detached: true 时不注册插件回调/);
+  assert.match(h.tool.description, /subscribe_agent/);
+  assert.match(h.tool.description, /双通道重复通知/);
 });
 
 test("具名 Profile 覆盖和系统标签攻击在创建前返回 isError", async () => {

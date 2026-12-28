@@ -11,6 +11,10 @@ host 设置文档 `dispatch` 提供两项设置：
 
 具名 Profile 不接受 custom 覆盖参数，用户标签不能覆盖 `paseo.*` 系统标签。`custom` 逃生舱要求原因与 provider；命中受限前缀时，必须显式传 `allowBlockedQuotaPrefix: true`。该开关由调用方传入，插件无法独立核验用户授权。
 
-默认 `detached: false` 并启用自动父级回调。完成、失败、取消、权限请求和未回流最终状态的关闭事件会排队发送给父 Agent；助手回复最多保留 3500 字符。用户解除父子关系后不再回流。`detached: true` 或 `subscribe: false` 不启用自动回调；如需监听，可调用 Paseo 的 `subscribe_agent`。同时传 `detached: true` 和 `subscribe: true` 会被拒绝。
+`create_agent_from_profile` 默认（`detached: false` 且未传 `subscribe: false`）会绑定父级并注册插件回调。插件回调不是 Paseo 的 durable subscription，而是通过 `send` 以 `activeTurnBehavior: "queue"` 排队投递给父 Agent；父 Agent 应结束当前回合等待回调，不要轮询——若父 Agent 不结束当前回合，回调会一直排队等待。完成、失败、取消、权限请求和未回流最终状态的关闭事件会回流给父 Agent；助手回复最多保留 3500 字符。用户解除父子关系后不再回流。
+
+派发结果中的 `callbackRegistered: true` 与 `callbackDelivery: "queue"` 表示插件回调已注册及其投递方式；`subscribed` 是保留给旧消费者的兼容字段，值等于 `callbackRegistered`，不表示 durable subscription。插件回调开启时，`list_agent_subscriptions` 不包含该插件派发的 Worker（父 Agent 无其他 durable subscription 时为 0），且 `send_agent_prompt` 返回 `subscribed: false`，二者可以同时存在，不代表回调失效或消息丢失。
+
+`subscribe: false` 或 `detached: true` 不注册插件回调，此时 `callbackRegistered: false`、`callbackDelivery: null`。如需 durable 通知，可调用 Paseo 的 `subscribe_agent`；同一 Worker 应只选择一种通知通道，避免插件回调与 durable subscription 双通道重复通知。同时传 `detached: true` 和 `subscribe: true` 会被拒绝。
 
 插件保存派发 metadata 与业务标签，不修改 daemon 的 Profile 或 provider 配置。通知去重保存在进程内，重启会清空；turn 和权限请求各保留最近 500 条记录，最终状态与关闭记录保留最近 5000 条。会话打开时设置读取超过 2 秒会记录告警并使用默认值。
