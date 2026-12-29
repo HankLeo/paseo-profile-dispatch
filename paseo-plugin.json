@@ -1,7 +1,7 @@
 {
   "id": "paseo-profile-dispatch",
   "name": "Paseo Profile 派发",
-  "description": "跨 Agent Harness 按最新 Profile 派发子 Agent，并通过插件回调（queue 投递，非 durable subscription）向父 Agent 回流完成、异常与权限通知。",
+  "description": "跨 Agent Harness 按 daemon 最新 Profile 派发子 Agent，通知与结果消费沿用 Paseo 原生 subscribe_agent 机制。",
   "media": [],
   "requirements": {
     "paseo": ">=0.22.4"

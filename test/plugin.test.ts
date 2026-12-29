@@ -4,7 +4,7 @@ import type { PluginHookPayload, PluginHookResult, PluginServerContext, PluginSe
 import contribute from "../index.server";
 import { dispatchSettingsSchema } from "../server/settings";
 
-test("入口注册 host 设置与四个钩子，Worker 不读取设置，清理移除全部钩子", async () => {
+test("入口注册 host 设置与 agent.open.before 钩子，Worker 不读取设置，清理移除钩子", async () => {
   let reads = 0;
   let registration: unknown;
   const hooks = new Map<string, (payload: PluginHookPayload<"agent.open.before">) => Promise<PluginHookResult<"agent.open.before">>>();
@@ -22,7 +22,7 @@ test("入口注册 host 设置与四个钩子，Worker 不读取设置，清理�
     },
   } as unknown as PluginServerContext;
   const cleanup = contribute(server);
-  assert.deepEqual([...hooks.keys()], ["agent.open.before", "agent.turn.after", "agent.permission.before", "agent.close.after"]);
+  assert.deepEqual([...hooks.keys()], ["agent.open.before"]);
   assert.equal((registration as { scope: string }).scope, "host");
   const request: PluginSessionOpenRequest = {
     agentId: "root", workspaceId: "workspace", provider: "magent", cwd: "/project", reason: "create",

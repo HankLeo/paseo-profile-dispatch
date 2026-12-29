@@ -2,9 +2,8 @@ import { defineSettings } from "@getpaseo/plugin";
 import type { PluginSettings } from "@getpaseo/plugin/server";
 import { z } from "zod";
 
-export const dispatchSettingsSchema = z.strictObject({
+export const dispatchSettingsSchema = z.object({
   disableTopLevelMagentSubagents: z.boolean().default(false),
-  blockedModelPrefixes: z.array(z.string().min(1)).default(["restricted-vendor/", "quota-proxy/"]),
 });
 
 export type DispatchSettings = z.output<typeof dispatchSettingsSchema>;

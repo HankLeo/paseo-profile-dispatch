@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AgentToolDefinition, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
-import { assertQuotaAllowed, buildLaunch, dispatchInputSchema, formatProfiles, isAcpProvider, parseProvider, resolveProfile } from "../server/profiles";
+import { buildLaunch, dispatchInputSchema, formatProfiles, isAcpProvider, parseProvider, resolveProfile } from "../server/profiles";
 import { isWorker, prepareAgentOpen } from "../server/opening";
 import { dispatchSettingsSchema, readDispatchSettings, readOpenSettings } from "../server/settings";
 
@@ -17,36 +17,26 @@ const config = { agentProfiles: [profile], providers: {} };
 test("严格校验输入必填字段、长度、类型与未知字段", () => {
   assert.equal(dispatchInputSchema.safeParse(input).success, true);
   for (const patch of [{ profileId: "" }, { title: "x".repeat(61) }, { initialPrompt: "" },
-    { workspaceId: "" }, { detached: "false" }, { labels: { tag: 1 } }, { features: {} }]) {
+    { workspaceId: "" }, { detached: "false" }, { labels: { tag: 1 } }, { features: {} },
+    { subscribe: true }, { allowBlockedQuotaPrefix: true }]) {
     assert.equal(dispatchInputSchema.safeParse({ ...input, ...patch }).success, false);
   }
   assert.equal(dispatchInputSchema.safeParse({ ...input, customOptions: { nested: { allowed: true } } }).success, true);
 });
 
-test("detached 与 subscribe 参数级说明区分插件回调与 durable subscription", () => {
-  const { detached, subscribe } = dispatchInputSchema.shape;
-  assert.match(detached.description ?? "", /默认 false/);
-  assert.match(detached.description ?? "", /插件回调.*queue 投递.*非 durable subscription/);
-  assert.match(detached.description ?? "", /detached: true 时不可传 subscribe: true/);
-  assert.match(subscribe.description ?? "", /默认 true/);
-  assert.match(subscribe.description ?? "", /插件回调.*queue 投递.*非 durable subscription/);
-  assert.match(subscribe.description ?? "", /subscribe_agent/);
-  assert.match(subscribe.description ?? "", /detached: true 时不可传 subscribe: true/);
-});
-
 test("解析 Profile 精确保留模型、只读模式、思考、系统提示与 options", () => {
-  assert.deepEqual(resolveProfile(input, config, settings), {
+  assert.deepEqual(resolveProfile(input, config), {
     provider: "magent", model: "glm/model", modeId: "plan", thinkingOptionId: "max",
     systemPrompt: "  严禁写入  ", options: { auto_accept: true },
   });
   const legacy = { ...profile, featureValues: { auto_accept: false, legacy: true } };
-  assert.deepEqual(resolveProfile(input, { ...config, agentProfiles: [legacy] }, settings).options, {
+  assert.deepEqual(resolveProfile(input, { ...config, agentProfiles: [legacy] }).options, {
     auto_accept: true, legacy: true,
   });
 });
 
 test("未知 Profile 报错提供完整实时列表，空列表明确提示", () => {
-  assert.throws(() => resolveProfile({ ...input, profileId: "missing" }, config, settings), (error: Error) => {
+  assert.throws(() => resolveProfile({ ...input, profileId: "missing" }, config), (error: Error) => {
     for (const expected of ["reviewer", "只读审查", "magent/glm/model", "plan", "只读审查专用"]) {
       assert.ok(error.message.includes(expected));
     }
@@ -55,66 +45,31 @@ test("未知 Profile 报错提供完整实时列表，空列表明确提示", ()
   assert.match(formatProfiles([]), /没有可用 Profile/);
 });
 
-test("具名 Profile 拒绝每一种 custom 覆盖和额度开关（包含空值与 false）", () => {
+test("具名 Profile 拒绝每一种 custom 覆盖（包含空值）", () => {
   for (const patch of [
     { customReason: "覆盖" }, { customProvider: "codex/model" }, { customModeId: "" },
     { customThinkingOptionId: "" }, { customSystemPrompt: "" }, { customOptions: {} },
-    { allowBlockedQuotaPrefix: false }, { allowBlockedQuotaPrefix: true },
   ]) {
-    assert.throws(() => resolveProfile(dispatchInputSchema.parse({ ...input, ...patch }), config, settings), /禁止混用 custom/);
+    assert.throws(() => resolveProfile(dispatchInputSchema.parse({ ...input, ...patch }), config), /禁止混用 custom/);
   }
 });
 
 test("用户标签不可覆盖 paseo.*，普通标签可用", () => {
-  assert.throws(() => resolveProfile({ ...input, labels: { "paseo.parent-agent-id": "spoof" } }, config, settings), /系统标签/);
-  assert.doesNotThrow(() => resolveProfile({ ...input, labels: { task: "review" } }, config, settings));
+  assert.throws(() => resolveProfile({ ...input, labels: { "paseo.parent-agent-id": "spoof" } }, config), /系统标签/);
+  assert.doesNotThrow(() => resolveProfile({ ...input, labels: { task: "review" } }, config));
 });
 
 test("custom 要求有效原因和 provider；可保留 slash 模型、纯 provider 和自定义设置", () => {
   const custom = { ...input, profileId: "custom", customReason: "现有 Profile 不适合", customProvider: "codex/vendor/model" };
   for (const patch of [{ customReason: undefined }, { customProvider: undefined }, { customReason: "  " }]) {
-    assert.throws(() => resolveProfile({ ...custom, ...patch }, config, settings), /必须提供/);
+    assert.throws(() => resolveProfile({ ...custom, ...patch }, config), /必须提供/);
   }
-  const resolved = resolveProfile({ ...custom, customModeId: "read-only", customOptions: { approval_policy: "never" } }, config, settings);
+  const resolved = resolveProfile({ ...custom, customModeId: "read-only", customOptions: { approval_policy: "never" } }, config);
   assert.equal(resolved.model, "vendor/model");
   assert.equal(resolved.modeId, "read-only");
   assert.deepEqual(resolved.options, { approval_policy: "never" });
   assert.deepEqual(parseProvider("codex"), { provider: "codex", model: undefined });
   for (const invalid of ["", "/model", "codex/"]) assert.throws(() => parseProvider(invalid), /provider/);
-});
-
-test("custom 同时检查 model 与完整 provider 前缀，仅显式 true 或配置关闭可放行", () => {
-  const custom = { ...input, profileId: "custom", customReason: "用户授权" };
-  for (const customProvider of ["codex/restricted-vendor/gpt", "magent/quota-proxy/gpt", "restricted-vendor/gpt", "quota-proxy/gpt"]) {
-    for (const allowBlockedQuotaPrefix of [undefined, false]) {
-      assert.throws(() => resolveProfile({ ...custom, customProvider, allowBlockedQuotaPrefix }, config, settings), /受限额度前缀/);
-    }
-    assert.doesNotThrow(() => resolveProfile({ ...custom, customProvider, allowBlockedQuotaPrefix: true }, config, settings));
-  }
-  assert.doesNotThrow(() => resolveProfile({ ...custom, customProvider: "codex/gateway-ide/gpt" }, config, settings));
-  assert.doesNotThrow(() => resolveProfile({ ...custom, customProvider: "codex/quota-proxy/gpt" }, config, { ...settings, blockedModelPrefixes: [] }));
-  assert.throws(() => assertQuotaAllowed(custom, { provider: "codex", model: "quota-proxy/default" }, settings), /受限额度/);
-});
-
-test("custom 展开 DSH JSON 字符串数组，包含转义前缀或非法 JSON 仍拦截", () => {
-  const custom = { ...input, profileId: "custom", customReason: "额度检查" };
-  const escapedModel = '["channel-b","sub' + String.raw`\u0032` + 'api/gpt"]';
-  for (const model of ['["channel-b","quota-proxy/gpt"]',
-    '["restricted-vendor/gpt","channel-b"]', escapedModel, '["group","quota-proxy/gpt"']) {
-    assert.throws(() => resolveProfile({ ...custom, customProvider: `dsh/${model}` }, config, settings), /受限额度前缀/);
-  }
-  assert.doesNotThrow(() => resolveProfile({ ...custom, customProvider: 'dsh/["channel-b","gateway-main/deepseek"]' }, config, settings));
-});
-
-test("custom 大小写、路径中段和独立受限段均拦截，配置前缀也归一化", () => {
-  const custom = { ...input, profileId: "custom", customReason: "额度检查" };
-  for (const customProvider of ["codex/Quota-Proxy/gpt", "codex/RESTRICTED-VENDOR/gpt",
-    "dsh/gateway-main/quota-proxy/gpt", "codex/vendor/restricted-vendor/gpt", "codex/quota-proxy"]) {
-    assert.throws(() => resolveProfile({ ...custom, customProvider }, config, settings), /受限额度前缀/);
-  }
-  assert.throws(() => resolveProfile({ ...custom, customProvider: "codex/vendor/quota-proxy/gpt" }, config,
-    { ...settings, blockedModelPrefixes: ["Quota-Proxy/"] }), /受限额度前缀/);
-  assert.doesNotThrow(() => resolveProfile({ ...custom, customProvider: "codex/vendor/quota-proxy-compatible" }, config, settings));
 });
 
 test("ACP 判断兼容已知 Harness、raw agents.providers 与 SDK 展平 providers", () => {
@@ -123,6 +78,7 @@ test("ACP 判断兼容已知 Harness、raw agents.providers 与 SDK 展平 provi
   assert.equal(isAcpProvider("custom-acp", { ...config, agents: { providers: { "custom-acp": { extends: "acp" } } } }), true);
   assert.equal(isAcpProvider("custom-acp", { ...config, providers: { "custom-acp": { extends: "acp" } } }), true);
   assert.equal(isAcpProvider("codex", config), false);
+  assert.equal(isAcpProvider("opencode", config), false);
   assert.equal(isAcpProvider("claude", config), false);
 });
 
@@ -146,14 +102,14 @@ test("ACP 沿间接继承链解析，兼容 magent/dsh、混合结构并安全�
 });
 
 test("ACP 前置非空系统提示同时保留 config；非 ACP 保持原始 prompt", () => {
-  const resolved = resolveProfile(input, config, settings);
+  const resolved = resolveProfile(input, config);
   const launch = buildLaunch("reviewer", resolved, input.initialPrompt, config);
   assert.equal(launch.prompt, '<profile-system-prompt profile="reviewer">\n严禁写入\n</profile-system-prompt>\n\n请审查');
   assert.equal(launch.config.systemPrompt, profile.systemPrompt);
   assert.equal(launch.config.provider, "magent/glm/model");
   assert.deepEqual(launch.config.options, { auto_accept: true });
   assert.equal(launch.acpSystemPromptInjected, true);
-  for (const provider of ["codex", "claude"]) {
+  for (const provider of ["codex", "opencode", "claude"]) {
     const nonAcp = buildLaunch("reviewer", { ...resolved, provider }, input.initialPrompt, config);
     assert.equal(nonAcp.prompt, input.initialPrompt);
     assert.equal(nonAcp.acpSystemPromptInjected, false);
@@ -164,7 +120,8 @@ test("ACP 前置非空系统提示同时保留 config；非 ACP 保持原始 pro
   assert.throws(() => buildLaunch("custom", { provider: "codex", options: { invalid: () => {} } }, "task", config));
 });
 
-test("开关默认关闭，后台与 Worker 不注入工具且完全不修改环境", () => {
+test("开关默认关闭，兼容旧设置额外键，后台与 Worker 不注入工具且完全不修改环境", () => {
+  assert.deepEqual(dispatchSettingsSchema.parse({ blockedModelPrefixes: ["quota-proxy/"] }), { disableTopLevelMagentSubagents: false });
   const request: PluginSessionOpenRequest = {
     agentId: "root", workspaceId: "workspace", provider: "magent", cwd: "/project", reason: "create",
     purpose: "interactive", title: "root", background: false, labels: {}, metadata: {},
@@ -177,7 +134,6 @@ test("开关默认关闭，后台与 Worker 不注入工具且完全不修改环
   assert.equal(topLevel.env, request.env);
   assert.deepEqual(topLevel.tools, [tool]);
   assert.equal(settings.disableTopLevelMagentSubagents, false);
-  assert.deepEqual(settings.blockedModelPrefixes, ["restricted-vendor/", "quota-proxy/"]);
   const enabled = { ...settings, disableTopLevelMagentSubagents: true };
   assert.deepEqual(prepareAgentOpen(request, enabled, tool)!.env, { GROK_SUBAGENTS: "0", OTHER: "keep" });
   assert.equal(prepareAgentOpen({ ...request, provider: "codex" }, enabled, tool)!.env, request.env);

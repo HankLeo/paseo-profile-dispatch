@@ -1,6 +1,5 @@
 import type { PaseoAgentConfig, PaseoApi } from "@getpaseo/client";
 import { z } from "zod";
-import type { DispatchSettings } from "./settings";
 
 export const dispatchInputSchema = z.strictObject({
   profileId: z.string().min(1),
@@ -8,10 +7,7 @@ export const dispatchInputSchema = z.strictObject({
   initialPrompt: z.string().min(1),
   workspaceId: z.string().min(1).optional(),
   detached: z.boolean().optional().describe(
-    "默认 false。设 true 时不绑定父级且不注册插件回调（插件回调为 queue 投递、非 durable subscription）；detached: true 时不可传 subscribe: true。",
-  ),
-  subscribe: z.boolean().optional().describe(
-    "默认 true（未 detached 时生效）：注册插件回调，以 queue 投递给父 Agent，非 durable subscription；需要 durable 通知请改用 subscribe_agent。detached: true 时不可传 subscribe: true。",
+    "默认 false（绑定父级为子 Agent）；设 true 创建独立 Agent，无父级绑定与归档级联。",
   ),
   labels: z.record(z.string(), z.string()).optional(),
   customReason: z.string().min(1).optional(),
@@ -20,7 +16,6 @@ export const dispatchInputSchema = z.strictObject({
   customThinkingOptionId: z.string().optional(),
   customSystemPrompt: z.string().optional(),
   customOptions: z.record(z.string(), z.unknown()).optional(),
-  allowBlockedQuotaPrefix: z.boolean().optional(),
 });
 
 export type DispatchInput = z.output<typeof dispatchInputSchema>;
@@ -59,44 +54,14 @@ export function formatProfiles(profiles: Profile[]): string {
   })).join("\n");
 }
 
-export function assertQuotaAllowed(
-  input: DispatchInput,
-  profile: ResolvedProfile,
-  settings: DispatchSettings,
-): void {
-  if (input.profileId !== "custom" || input.allowBlockedQuotaPrefix === true) return;
-  const selections = [input.customProvider?.trim() ?? "", `${profile.provider}/${profile.model ?? ""}`, profile.model ?? ""];
-  if (profile.model?.trim().startsWith("[")) {
-    try {
-      const parts: unknown = JSON.parse(profile.model);
-      if (Array.isArray(parts)) selections.push(...parts.filter((part): part is string => typeof part === "string"));
-    } catch {
-      // 非法 JSON 仍检查原始字符串，避免跳过额度限制。
-    }
-  }
-  const candidates = selections.flatMap((selection) => {
-    const normalized = selection.trim().toLowerCase();
-    return [normalized, ...normalized.split(/[/",\[\]]/).map((part) => part.trim())];
-  });
-  const blockedPrefix = settings.blockedModelPrefixes.find((prefix) => {
-    const normalized = prefix.trim().toLowerCase();
-    const segment = normalized.replace(/[/]+$/, "");
-    return candidates.some((candidate) => candidate.replace(/[/]+$/, "") === segment || candidate.includes(normalized));
-  });
-  if (blockedPrefix) {
-    throw new Error(`custom 派发命中受限额度前缀 ${blockedPrefix}；只有用户明确授权后，才可传 allowBlockedQuotaPrefix: true，并在 customReason 中说明。`);
-  }
-}
-
 export function resolveProfile(
   input: DispatchInput,
   daemonConfig: ProfileConfig,
-  settings: DispatchSettings,
 ): ResolvedProfile {
   const reservedLabels = Object.keys(input.labels ?? {}).filter((key) => key.startsWith("paseo."));
   if (reservedLabels.length) throw new Error(`禁止覆盖 paseo.* 系统标签：${reservedLabels.join(", ")}`);
   if (input.profileId !== "custom") {
-    const customFields = Object.keys(input).filter((key) => key.startsWith("custom") || key === "allowBlockedQuotaPrefix");
+    const customFields = Object.keys(input).filter((key) => key.startsWith("custom"));
     if (customFields.length) throw new Error(`具名 Profile 禁止混用 custom 覆盖参数：${customFields.join(", ")}`);
     const profiles = daemonConfig.agentProfiles ?? [];
     const profile = profiles.find((profile) => profile.id === input.profileId);
@@ -113,15 +78,13 @@ export function resolveProfile(
   if (!input.customReason?.trim() || !input.customProvider?.trim()) {
     throw new Error("custom 逃生舱必须提供非空 customReason 和 customProvider。");
   }
-  const profile: ResolvedProfile = {
+  return {
     ...parseProvider(input.customProvider),
     modeId: input.customModeId,
     thinkingOptionId: input.customThinkingOptionId,
     systemPrompt: input.customSystemPrompt,
     options: input.customOptions,
   };
-  assertQuotaAllowed(input, profile, settings);
-  return profile;
 }
 
 export function isAcpProvider(provider: string, daemonConfig: ProfileConfig): boolean {
