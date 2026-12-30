@@ -6,7 +6,7 @@ import { dispatchSettings, readDispatchSettings, readOpenSettings } from "./serv
 export default function contribute(server: PluginServerContext) {
   const settings = server.registerSettings(dispatchSettings);
   const readSettings = () => readDispatchSettings(settings);
-  const tool = createProfileDispatchTool();
+  const tool = createProfileDispatchTool(readSettings);
   const stopOpen = server.addHook("agent.open.before", async ({ request }) => {
     if (request.background) return;
     if (isWorker(request)) return;

@@ -1,10 +1,13 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import type { PaseoAgentCreateOptions, PaseoApi } from "@getpaseo/client";
+import type { PaseoAgentCreateOptions, PaseoAgentListOptions, PaseoApi } from "@getpaseo/client";
 import { createPaseoApi } from "@getpaseo/client";
 import type { AgentToolContext, PluginHookAgent } from "@getpaseo/plugin/server";
 import { CreateAgentRequestMessageSchema } from "@getpaseo/protocol/messages";
 import { createProfileDispatchTool } from "../server/dispatch";
+import { DispatchCircuitBreaker, DispatchConcurrencyGuard, type GuardrailAgent } from "../server/guardrails";
+import type { Profile } from "../server/profiles";
+import { dispatchSettingsSchema, type DispatchSettings } from "../server/settings";
 
 const parent: PluginHookAgent = {
   id: "parent", workspaceId: "current-workspace", parentAgentId: null, provider: "codex",
@@ -16,36 +19,67 @@ const reviewer = {
   thinkingOptionId: "max", options: { auto_accept: true }, systemPrompt: "只读", notes: "审查专用",
 };
 
-function harness(agent: PluginHookAgent = parent) {
-  let profiles = [reviewer];
+function harness(agent: PluginHookAgent = parent, now: () => number = Date.now) {
+  let profiles: Profile[] = [reviewer];
+  let settings = dispatchSettingsSchema.parse({});
   let getCalls = 0;
   let createError = false;
+  let createCalls = 0;
+  let hasMore = false;
+  let providers: Record<string, { extends: string }> = {};
+  let agents: GuardrailAgent[] = [];
+  let workspace: { projectKind: "git" | "directory" | "non_git" | null; workspaceKind: "checkout" | "local_checkout" | "worktree" | "directory" } | null = {
+    projectKind: "git", workspaceKind: "worktree",
+  };
+  const listCalls: PaseoAgentListOptions[] = [];
+  const refreshCalls: string[] = [];
+  const agentRefreshCalls: string[] = [];
   const creations: { workspaceId: string | null; options: Omit<PaseoAgentCreateOptions, "cwd"> & { cwd?: string } }[] = [];
   async function create(workspaceId: string | null, options: Omit<PaseoAgentCreateOptions, "cwd">) {
+    createCalls++;
     if (createError) throw new Error("create failed");
     creations.push({ workspaceId, options });
     return { id: `child-${creations.length}`, workspaceId: workspaceId ?? "generated-workspace" };
   }
   const paseo = {
-    config: { get: async () => { getCalls++; return { config: { agentProfiles: profiles, providers: {} } }; } },
+    config: { get: async () => { getCalls++; return { config: { agentProfiles: profiles, providers } }; } },
     workspaces: { ref: (workspaceId: string) => ({
       agents: { create: (options: Omit<PaseoAgentCreateOptions, "cwd">) => create(workspaceId, options) },
-      refresh: async () => ({ workspaceDirectory: `/workspaces/${workspaceId}` }),
+      refresh: async () => { refreshCalls.push(workspaceId); return workspace; },
     }) },
-    agents: { create: (options: PaseoAgentCreateOptions) => create(null, options) },
+    agents: {
+      create: (options: PaseoAgentCreateOptions) => create(null, options),
+      list: async (options: PaseoAgentListOptions) => {
+        listCalls.push(options);
+        return { entries: agents.map((agent) => ({ agent, project: null })), pageInfo: { hasMore } };
+      },
+      ref: (id: string) => ({ refresh: async () => {
+        agentRefreshCalls.push(id);
+        const agent = agents.find((agent) => agent.id === id);
+        return agent ? { agent, project: null } : null;
+      } }),
+    },
   } as unknown as PaseoApi;
   const context = { agent, paseo, signal: new AbortController().signal } as AgentToolContext;
-  const tool = createProfileDispatchTool();
+  const breaker = new DispatchCircuitBreaker(now);
+  const concurrencyGuard = new DispatchConcurrencyGuard();
+  const tool = createProfileDispatchTool(async () => settings, breaker, concurrencyGuard);
   return {
-    tool, context, creations, getCalls: () => getCalls,
+    tool, context, creations, listCalls, refreshCalls, agentRefreshCalls, breaker, concurrencyGuard,
+    getCalls: () => getCalls, createCalls: () => createCalls,
     setProfiles: (value: typeof profiles) => { profiles = value; },
-    failCreate: () => { createError = true; },
+    setSettings: (value: Partial<DispatchSettings>) => { settings = dispatchSettingsSchema.parse({ ...settings, ...value }); },
+    setAgents: (value: GuardrailAgent[]) => { agents = value; },
+    setHasMore: (value: boolean) => { hasMore = value; },
+    setProviders: (value: typeof providers) => { providers = value; },
+    setWorkspace: (value: typeof workspace) => { workspace = value; },
+    failCreate: (value = true) => { createError = value; },
   };
 }
 
 test("工具映射 Profile，默认保留父子关系、workspace 及业务标签，并指引调用原生 subscribe_agent", async () => {
   const h = harness();
-  const result = await h.tool.execute({ ...input, labels: { task: "review", "profile-dispatch.profile": "spoof" } }, h.context);
+  const result = await h.tool.execute({ ...input, labels: { task: "review", "profile-dispatch.profile": "spoof", "profile-dispatch.dispatcher": "spoof" } }, h.context);
   assert.equal(result.isError, undefined);
   assert.deepEqual(result.structuredContent, {
     agentId: "child-1", workspaceId: "current-workspace", profileId: "reviewer", provider: "magent",
@@ -58,12 +92,13 @@ test("工具映射 Profile，默认保留父子关系、workspace 及业务标�
   assert.equal("cwd" in options, false);
   assert.deepEqual(options.config, { provider: "magent/glm", modeId: "plan", thinkingOptionId: "max", systemPrompt: "只读", options: { auto_accept: true } });
   assert.match(options.prompt!, /<profile-system-prompt profile="reviewer">\n只读/);
-  assert.deepEqual(options.labels, { task: "review", "profile-dispatch.profile": "reviewer" });
+  assert.deepEqual(options.labels, { task: "review", "profile-dispatch.profile": "reviewer", "profile-dispatch.dispatcher": parent.id });
   const metadata = options.metadata!.profileDispatch as Record<string, unknown>;
   assert.equal(metadata.version, 1);
   assert.equal("notifyParentId" in metadata, false);
   assert.equal(metadata.detached, false);
   assert.equal(metadata.profileId, "reviewer");
+  assert.equal("overrides" in metadata, false);
   assert.ok(!Number.isNaN(Date.parse(metadata.createdAt as string)));
   assert.match(result.text!, /未自动订阅/);
   assert.match(result.text!, /subscribe_agent/);
@@ -104,6 +139,7 @@ test("detached 开关控制父子绑定，返回值统一声明 subscribed: fals
     assert.equal(result.isError, undefined);
     const options = h.creations[0].options;
     assert.equal("parent" in options, !detached);
+    assert.equal(options.labels?.["profile-dispatch.dispatcher"], parent.id);
     const structured = result.structuredContent as { detached: boolean; subscribed: boolean };
     assert.equal(structured.detached, detached);
     assert.equal(structured.subscribed, false);
@@ -128,11 +164,11 @@ test("具名 Profile 覆盖和系统标签攻击在创建前返回 isError", asy
   assert.equal(h.creations.length, 0);
 });
 
-test("custom 逃生舱支持任意 provider 与原因 metadata，不拦截模型前缀", async () => {
+test("custom 额度逃生舱支持授权 provider 与原因 metadata", async () => {
   const h = harness();
   const custom = {
     ...input, profileId: "custom", customReason: "使用指定模型",
-    customProvider: "codex/quota-proxy/gpt", customOptions: { approval_policy: "never" },
+    customProvider: "codex/quota-proxy/gpt", customOptions: { approval_policy: "never" }, allowBlockedQuotaPrefix: true,
   };
   const result = await h.tool.execute(custom, h.context);
   assert.equal(result.isError, undefined);
@@ -153,7 +189,9 @@ test("创建失败安全返回 isError，不假报派发成功", async () => {
   const h = harness();
   h.failCreate();
   const result = await h.tool.execute(input, h.context);
-  assert.deepEqual(result, { isError: true, text: "create failed" });
+  assert.equal(result.isError, true);
+  assert.match(result.text!, /create failed/);
+  assert.match(result.text!, /连续创建失败 1 次/);
 });
 
 test("真实 SDK 将 config.options 发送为协议 providerOptions，拆分 provider/model 并传递 callerAgentId", async () => {
@@ -161,6 +199,7 @@ test("真实 SDK 将 config.options 发送为协议 providerOptions，拆分 pro
   const daemon = {
     getLastServerInfoMessage: () => ({ serverId: "host" }),
     getDaemonConfig: async () => ({ config: { agentProfiles: [reviewer], providers: {} } }),
+    fetchAgents: async () => ({ entries: [], pageInfo: {} }),
     findWorkspace: async (id: string) => ({ id, workspaceDirectory: "/actual-workspace" }),
     createAgent: async (options: Record<string, unknown>) => {
       sdkInput.push(options);
@@ -184,4 +223,521 @@ test("真实 SDK 将 config.options 发送为协议 providerOptions，拆分 pro
   assert.equal(sent.callerAgentId, parent.id);
   assert.equal((sent.labels as Record<string, string>)["profile-dispatch.profile"], input.profileId);
   assert.match(sent.initialPrompt as string, /profile-system-prompt/);
+});
+
+const coder: Profile = { id: "deep-coder", name: "深度编码", provider: "dsh", model: '["deepseek-v3"]', modeId: "full-access" };
+const fastCoder: Profile = { id: "fast-coder", name: "快速编码", provider: "codex", model: "gpt-5.1", notes: "故障时降级" };
+const advisor: Profile = { id: "advisor-gpt", name: "GPT 顾问", provider: "codex", model: "vendor/gateway-ide/ide/gpt-5.1-pro[1m]", modeId: "full-access" };
+const crReviewer: Profile = { id: "cr-reviewer", name: "独立审查", provider: "magent", model: "glm-4", notes: "只读独立 CR" };
+const coderInput = { ...input, profileId: "deep-coder", title: "编码", initialPrompt: "实现" };
+
+function worker(id: string, patch: Partial<GuardrailAgent> = {}): GuardrailAgent {
+  return {
+    id, provider: "codex", model: "gpt-5.1", title: `编码 ${id}`, status: "running", archivedAt: null,
+    workspaceId: parent.workspaceId!, createdAt: "2026-12-30T10:00:00Z", updatedAt: "2026-12-30T10:00:00Z",
+    labels: { "paseo.parent-agent-id": parent.id, "profile-dispatch.profile": "fast-coder" }, ...patch,
+  };
+}
+
+test("额度护栏在任何 SDK 列表或创建前拦截 custom，具名额度 Profile 放行", async () => {
+  const h = harness();
+  const custom = { ...input, profileId: "custom", customReason: "任务", customProvider: "codex/vendor/QUOTA-PROXY/gpt" };
+  for (const allowBlockedQuotaPrefix of [undefined, false]) {
+    const result = await h.tool.execute({ ...custom, allowBlockedQuotaPrefix }, h.context);
+    assert.equal(result.isError, true);
+    assert.match(result.text!, /受限额度.*用户明确授权.*customReason/);
+  }
+  assert.equal(h.listCalls.length, 0);
+  assert.equal(h.createCalls(), 0);
+  assert.equal((await h.tool.execute({ ...custom, allowBlockedQuotaPrefix: true }, h.context)).isError, undefined);
+  h.setSettings({ blockedModelPrefixes: [] });
+  assert.equal((await h.tool.execute(custom, h.context)).isError, undefined);
+  h.setProfiles([{ ...coder, provider: "restricted-vendor", model: "quota-proxy/gpt" }]);
+  h.setSettings({ blockedModelPrefixes: ["restricted-vendor/", "quota-proxy/"] });
+  assert.equal((await h.tool.execute(coderInput, h.context)).isError, undefined);
+});
+
+test("活跃 Worker 二次过滤并在达到上限时列出详情，detached 同样检查，0 关闭", async () => {
+  const h = harness();
+  const active = [worker("a"), worker("b", { status: "initializing" }), worker("c"), worker("d")];
+  const excluded = [worker("idle", { status: "idle" }), worker("error", { status: "error" }),
+    worker("closed", { status: "closed" }), worker("archived", { archivedAt: "2026-12-31" }),
+    worker("foreign", { labels: { "paseo.parent-agent-id": "other" } }), worker("unlabeled", { labels: undefined })];
+  h.setAgents([...active.slice(0, 3), ...excluded]);
+  assert.equal((await h.tool.execute(input, h.context)).isError, undefined);
+  h.setAgents([...active, ...excluded]);
+  const blocked = await h.tool.execute(input, h.context);
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.text!, /上限 4（当前 4）.*等待完成或清理/);
+  for (const agent of active) assert.ok(blocked.text!.includes(`${agent.id} / ${agent.title} / fast-coder / ${agent.status}`));
+  for (const agent of excluded) assert.ok(!blocked.text!.includes(`${agent.id} /`));
+  assert.deepEqual(h.listCalls[0], { filter: { statuses: ["initializing", "running"], includeArchived: false } });
+  assert.equal(h.createCalls(), 1);
+  assert.equal(h.refreshCalls.length, 0);
+  assert.equal((await h.tool.execute({ ...input, detached: true }, h.context)).isError, true);
+  assert.equal(h.listCalls.length, 3);
+  h.setSettings({ maxActiveWorkers: 0 });
+  assert.equal((await h.tool.execute(input, h.context)).isError, undefined);
+  assert.equal(h.listCalls.length, 3);
+});
+
+test("可写 Profile 拦截两种 Git 主 checkout，显式放行、host 关闭及安全 workspace 放行", async () => {
+  const h = harness();
+  h.setProfiles([coder]);
+  for (const workspaceKind of ["checkout", "local_checkout"] as const) {
+    h.setWorkspace({ projectKind: null, workspaceKind });
+    const result = await h.tool.execute({ ...coderInput, allowMainCheckout: false }, h.context);
+    assert.equal(result.isError, true);
+    assert.match(result.text!, /create_workspace.*worktree.*branch-off.*feature\/<描述>.*workspaceId.*allowMainCheckout: true/);
+  }
+  assert.equal(h.createCalls(), 0);
+  assert.deepEqual(h.refreshCalls, ["current-workspace", "current-workspace"]);
+  assert.equal((await h.tool.execute({ ...coderInput, allowMainCheckout: true }, h.context)).isError, undefined);
+  assert.equal(h.refreshCalls.length, 2);
+  h.setSettings({ blockWritableMainCheckout: false });
+  assert.equal((await h.tool.execute(coderInput, h.context)).isError, undefined);
+  assert.equal(h.refreshCalls.length, 2);
+  h.setSettings({ blockWritableMainCheckout: true });
+  for (const workspace of [
+    { projectKind: "git", workspaceKind: "worktree" }, { projectKind: "git", workspaceKind: "directory" },
+    { projectKind: "directory", workspaceKind: "directory" }, { projectKind: "non_git", workspaceKind: "worktree" },
+  ] as const) {
+    h.setWorkspace(workspace);
+    assert.equal((await h.tool.execute(coderInput, h.context)).isError, undefined);
+  }
+  for (const projectKind of ["git", "directory", "non_git", null] as const) {
+    h.setWorkspace({ projectKind, workspaceKind: "checkout" });
+    assert.equal((await h.tool.execute(coderInput, h.context)).isError, true);
+  }
+  h.setWorkspace(null);
+  const unknown = await h.tool.execute(coderInput, h.context);
+  assert.equal(unknown.isError, true);
+  assert.match(unknown.text!, /无法确认目标工作区类型.*workspaceId 有效.*隔离 worktree.*allowMainCheckout: true/);
+  assert.equal((await h.tool.execute({ ...coderInput, allowMainCheckout: true }, h.context)).isError, undefined);
+  assert.equal((await h.tool.execute({ ...coderInput, profileId: "custom", customProvider: "codex", customReason: "只读", customModeId: "read_only" }, h.context)).isError, undefined);
+  const noWorkspace = harness({ ...parent, workspaceId: null });
+  noWorkspace.setProfiles([coder]);
+  assert.equal((await noWorkspace.tool.execute(coderInput, noWorkspace.context)).isError, undefined);
+  assert.equal(noWorkspace.refreshCalls.length, 0);
+});
+
+test("主 checkout 只读角色/权限豁免保持所有 host 配置，线上 advisor-gpt full-access 不刷新 workspace", async () => {
+  const h = harness();
+  h.setWorkspace({ projectKind: "git", workspaceKind: "checkout" });
+  const readonly = [advisor, crReviewer, ...["scout", "architect", "deep-research"].map((id) => ({ ...coder, id })),
+    { ...coder, id: "plan-profile", modeId: "PLAN" }, { ...coder, id: "readonly-profile", modeId: "Readonly" },
+    { ...coder, id: "sandbox-profile", options: { sandbox_mode: "read-only" } }];
+  h.setProfiles(readonly);
+  for (const profile of readonly) {
+    assert.equal((await h.tool.execute({ ...input, profileId: profile.id }, h.context)).isError, undefined, profile.id);
+  }
+  assert.equal(h.refreshCalls.length, 0);
+  assert.equal(h.creations[0].options.config.modeId, "full-access");
+  assert.equal(h.creations[0].options.config.provider, "codex/vendor/gateway-ide/ide/gpt-5.1-pro[1m]");
+});
+
+test("跨家族自动定位最新未归档编码 Worker，排除父级、只读角色、verifier 与其他 workspace", async () => {
+  const h = harness();
+  h.setSettings({ maxActiveWorkers: 20 });
+  h.setProfiles([coder, fastCoder, advisor, crReviewer, { ...coder, id: "readonly-coder", modeId: "plan" }]);
+  const newest = worker("newest", { status: "idle", updatedAt: "2026-12-31T10:00:00Z" });
+  const excluded = [worker(parent.id), worker("archived", { archivedAt: "2026-12-31" }),
+    worker("other-ws", { workspaceId: "other" }), worker("unlabeled", { labels: {} }),
+    ...["advisor-gpt", "scout", "cr-reviewer", "architect", "deep-research", "verifier", "readonly-coder"].map((id) => worker(id, {
+      labels: { "profile-dispatch.profile": id },
+    })), worker("readonly-mode", { currentModeId: "read-only" }),
+    worker("readonly-options", { options: { sandbox_mode: "read-only" } })];
+  const old = worker("old", { provider: "dsh", model: '["DeepSeek-v3"]', updatedAt: "2026-12-29T10:00:00Z" });
+  h.setAgents([old, newest, ...excluded.map((agent) => ({ ...agent, updatedAt: "2027-01-01T10:00:00Z" }))]);
+  const result = await h.tool.execute({ ...input, profileId: advisor.id }, h.context);
+  assert.equal(result.isError, true);
+  assert.match(result.text!, /advisor-gpt.*newest.*fast-coder.*gpt 模型家族.*cr-reviewer.*glm.*只读独立 CR.*allowSameModelFamily: true/);
+  assert.deepEqual(h.listCalls[1], { filter: { workspaceId: "current-workspace", includeArchived: false } });
+  assert.equal(h.createCalls(), 0);
+  assert.equal(h.refreshCalls.length, 0);
+  h.setAgents([old, ...excluded]);
+  assert.equal((await h.tool.execute({ ...input, profileId: advisor.id }, h.context)).isError, undefined);
+  h.setAgents([worker("created-latest", { updatedAt: undefined, createdAt: "2026-12-31T11:00:00Z" }), old]);
+  assert.equal((await h.tool.execute({ ...input, profileId: advisor.id }, h.context)).isError, true);
+});
+
+test("reviewingAgentId 精确指定 Worker；同源、未知、无目标及显式/host 逃生舱", async () => {
+  const h = harness();
+  h.setProfiles([coder, advisor, crReviewer, { ...crReviewer, id: "advisor-glm", provider: "magent/GLM-4", model: undefined },
+    { ...advisor, id: "advisor-unknown", model: "opaque-model" }]);
+  h.setSettings({ maxActiveWorkers: 0 });
+  h.setAgents([worker("exact", { workspaceId: "other", status: "idle" }),
+    worker("deepseek", { provider: "dsh", model: '["DeepSeek-v3"]' }), worker("unknown", { model: "opaque" })]);
+  const reviewInput = { ...input, profileId: advisor.id, reviewingAgentId: "exact" };
+  const blocked = await h.tool.execute(reviewInput, h.context);
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.text!, /exact.*gpt 模型家族/);
+  assert.deepEqual(h.agentRefreshCalls, ["exact"]);
+  assert.equal(h.listCalls.length, 0);
+  const missing = await h.tool.execute({ ...reviewInput, reviewingAgentId: "missing" }, h.context);
+  assert.equal(missing.isError, true);
+  assert.match(missing.text!, /找不到.*missing/);
+  for (const patch of [{ reviewingAgentId: "deepseek" }, { reviewingAgentId: "unknown" },
+    { profileId: "advisor-unknown" }, { allowSameModelFamily: true }, { reviewingAgentId: "missing", allowSameModelFamily: true }]) {
+    assert.equal((await h.tool.execute({ ...reviewInput, ...patch }, h.context)).isError, undefined);
+  }
+  h.setSettings({ enforceCrossFamilyReview: false });
+  const refreshes = h.agentRefreshCalls.length;
+  assert.equal((await h.tool.execute(reviewInput, h.context)).isError, undefined);
+  assert.equal(h.agentRefreshCalls.length, refreshes);
+  h.setSettings({ enforceCrossFamilyReview: true });
+  h.setAgents([]);
+  assert.equal((await h.tool.execute({ ...input, profileId: advisor.id }, h.context)).isError, undefined);
+  const fallback = harness({ ...parent, workspaceId: null });
+  fallback.setProfiles([advisor]);
+  fallback.setSettings({ maxActiveWorkers: 0 });
+  assert.equal((await fallback.tool.execute({ ...input, profileId: advisor.id }, fallback.context)).isError, undefined);
+  assert.equal(fallback.listCalls.length, 0);
+});
+
+test("非审查角色显式 reviewingAgentId 也校验同源，CR 无候选说明，普通编码不触发校验", async () => {
+  const h = harness();
+  h.setProfiles([{ ...coder, provider: "dsh", model: '["DeepSeek-v3"]' }, { ...crReviewer, provider: "dsh", model: undefined }]);
+  h.setAgents([worker("dsh", { provider: "dsh", model: null })]);
+  const blocked = await h.tool.execute({ ...coderInput, reviewingAgentId: "dsh" }, h.context);
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.text!, /deepseek 模型家族.*没有.*不同家族/);
+  assert.equal((await h.tool.execute({ ...input, profileId: crReviewer.id }, h.context)).isError, true);
+  assert.equal((await h.tool.execute(coderInput, h.context)).isError, undefined);
+  assert.equal(h.creations[0].options.config.provider, 'dsh/["DeepSeek-v3"]');
+});
+
+test("连续创建失败达到阈值熔断，附最新降级 Profile 建议，成功清零及 reset 显式恢复", async () => {
+  const h = harness();
+  h.setProfiles([coder, fastCoder]);
+  h.failCreate();
+  for (let count = 1; count <= 3; count++) {
+    const failed = await h.tool.execute(coderInput, h.context);
+    assert.equal(failed.isError, true);
+    assert.match(failed.text!, new RegExp(`连续创建失败 ${count} 次`));
+    assert.match(failed.text!, /fast-coder.*快速编码.*故障时降级/);
+  }
+  h.setProfiles([coder, { ...fastCoder, notes: "最新降级 notes" }]);
+  const blocked = await h.tool.execute(coderInput, h.context);
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.text!, /失败 3 次.*熔断.*600 秒.*create failed.*最新降级 notes.*resetCircuitBreaker/);
+  assert.equal(h.createCalls(), 3);
+  h.failCreate(false);
+  assert.equal((await h.tool.execute({ ...coderInput, resetCircuitBreaker: true }, h.context)).isError, undefined);
+  h.failCreate();
+  assert.match((await h.tool.execute(coderInput, h.context)).text!, /失败 1 次/);
+  h.failCreate(false);
+  assert.equal((await h.tool.execute(coderInput, h.context)).isError, undefined);
+  h.failCreate();
+  assert.match((await h.tool.execute(coderInput, h.context)).text!, /失败 1 次/);
+});
+
+test("熔断冷却自动恢复、阈值 0 关闭，workspace、Profile 和无 workspace cwd scope 隔离", async () => {
+  let now = 0;
+  const h = harness({ ...parent, workspaceId: null }, () => now);
+  h.setProfiles([coder, fastCoder]);
+  h.setSettings({ circuitBreakerThreshold: 1, circuitBreakerCooldownMs: 1000 });
+  h.failCreate();
+  await h.tool.execute(coderInput, h.context);
+  const blocked = await h.tool.execute(coderInput, h.context);
+  assert.equal(blocked.isError, true);
+  assert.match(blocked.text!, /熔断.*1 秒/);
+  assert.equal(h.createCalls(), 1);
+  for (const [patch, context] of [
+    [{ workspaceId: "different" }, h.context], [{ profileId: "fast-coder" }, h.context],
+    [{}, { ...h.context, agent: { ...h.context.agent, cwd: "/other" } }],
+  ] as const) {
+    assert.match((await h.tool.execute({ ...coderInput, ...patch }, context)).text!, /失败 1 次/);
+  }
+  now = 999;
+  assert.match((await h.tool.execute(coderInput, h.context)).text!, /熔断/);
+  now = 1000;
+  assert.match((await h.tool.execute(coderInput, h.context)).text!, /失败 1 次/);
+  h.setSettings({ circuitBreakerThreshold: 0 });
+  for (let count = 2; count <= 4; count++) {
+    assert.match((await h.tool.execute(coderInput, h.context)).text!, new RegExp(`失败 ${count} 次`));
+  }
+  assert.equal(h.createCalls(), 8);
+});
+
+test("前置参数、quota、并发、workspace、跨家族或配置失败均不计入熔断", async () => {
+  const h = harness();
+  h.setProfiles([coder, advisor]);
+  h.setSettings({ circuitBreakerThreshold: 1 });
+  for (const patch of [{ customOptions: {} }, { allowBlockedQuotaPrefix: false },
+    { labels: { "paseo.parent-agent-id": "attack" } }, { initialPrompt: "" }]) {
+    assert.equal((await h.tool.execute({ ...coderInput, ...patch }, h.context)).isError, true);
+  }
+  h.setAgents([worker("a"), worker("b"), worker("c"), worker("d")]);
+  assert.equal((await h.tool.execute(coderInput, h.context)).isError, true);
+  h.setAgents([]);
+  h.setWorkspace({ projectKind: "git", workspaceKind: "checkout" });
+  assert.equal((await h.tool.execute(coderInput, h.context)).isError, true);
+  h.setWorkspace({ projectKind: "git", workspaceKind: "worktree" });
+  h.setAgents([worker("same")]);
+  const asReview = { ...input, profileId: advisor.id, reviewingAgentId: "same" };
+  assert.equal((await h.tool.execute(asReview, h.context)).isError, true);
+  h.setAgents([]);
+  h.setProfiles([{ ...coder, options: { invalid: () => {} } }, advisor]);
+  assert.equal((await h.tool.execute(coderInput, h.context)).isError, true);
+  h.setProfiles([coder, advisor]);
+  const custom = { ...input, profileId: "custom", customProvider: "codex/quota-proxy/gpt", customReason: "原因" };
+  assert.equal((await h.tool.execute(custom, h.context)).isError, true);
+  h.failCreate();
+  for (const request of [coderInput, { ...asReview, allowSameModelFamily: true }, { ...custom, allowBlockedQuotaPrefix: true }]) {
+    const result = await h.tool.execute(request, h.context);
+    assert.match(result.text!, /失败 1 次/);
+    assert.doesNotMatch(result.text!, /已熔断/);
+  }
+  assert.equal(h.createCalls(), 3);
+});
+
+test("派发每次读取实时 host 设置；读取异常/两秒超时回退完整默认护栏", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const warnings: string[] = [];
+  t.mock.method(console, "warn", (message: string) => { warnings.push(message); });
+  const h = harness();
+  const custom = { ...input, profileId: "custom", customProvider: "codex/quota-proxy/gpt", customReason: "原因" };
+  const tool = createProfileDispatchTool(() => new Promise(() => {}), h.breaker, h.concurrencyGuard);
+  const pending = tool.execute(custom, h.context);
+  t.mock.timers.tick(1999);
+  assert.equal(h.getCalls(), 0);
+  t.mock.timers.tick(1);
+  const result = await pending;
+  assert.equal(result.isError, true);
+  assert.match(result.text!, /受限额度/);
+  assert.equal(warnings.length, 1);
+  const failing = createProfileDispatchTool(async () => { throw new Error("IPC failed"); }, h.breaker, h.concurrencyGuard);
+  assert.match((await failing.execute(custom, h.context)).text!, /受限额度/);
+  assert.equal(warnings.length, 2);
+  assert.match((await createProfileDispatchTool(undefined, h.breaker, h.concurrencyGuard).execute(custom, h.context)).text!, /受限额度/);
+  h.setSettings({ blockedModelPrefixes: [] });
+  assert.equal((await h.tool.execute(custom, h.context)).isError, undefined);
+  h.setSettings({ blockedModelPrefixes: ["quota-proxy/"] });
+  assert.equal((await h.tool.execute(custom, h.context)).isError, true);
+});
+
+test("不同工具实例共享注入的熔断，同 scope 不受父 Agent ID 或 detached 影响", async () => {
+  const h = harness({ ...parent, workspaceId: "shared-circuit-test" });
+  h.setProfiles([coder, fastCoder]);
+  h.failCreate();
+  const readSettings = async () => dispatchSettingsSchema.parse({ circuitBreakerThreshold: 1 });
+  const first = createProfileDispatchTool(readSettings, h.breaker, h.concurrencyGuard);
+  const second = createProfileDispatchTool(readSettings, h.breaker, h.concurrencyGuard);
+  assert.match((await first.execute(coderInput, h.context)).text!, /失败 1 次/);
+  const blocked = await second.execute({ ...coderInput, detached: true }, {
+    ...h.context, agent: { ...h.context.agent, id: "another-parent" },
+  });
+  assert.match(blocked.text!, /已熔断/);
+  assert.equal(h.createCalls(), 1);
+  h.failCreate(false);
+  assert.equal((await second.execute({ ...coderInput, resetCircuitBreaker: true }, h.context)).isError, undefined);
+  assert.equal((await first.execute(coderInput, h.context)).isError, undefined);
+});
+
+test("SDK 前置查询抛错安全返回且不计入熔断，实际 create 抛非 Error 仍计数", async () => {
+  const h = harness();
+  h.setProfiles([coder, advisor]);
+  h.setSettings({ circuitBreakerThreshold: 1 });
+  const configFailure = { ...h.context, paseo: { ...h.context.paseo,
+    config: { get: async () => { throw new Error("config failed"); } },
+  } } as unknown as AgentToolContext;
+  const listFailure = { ...h.context, paseo: { ...h.context.paseo, agents: { ...h.context.paseo.agents,
+    list: async () => { throw new Error("list failed"); },
+  } } } as unknown as AgentToolContext;
+  const workspaceFailure = { ...h.context, paseo: { ...h.context.paseo, workspaces: { ref: () => ({
+    refresh: async () => { throw new Error("workspace failed"); },
+  }) } } } as unknown as AgentToolContext;
+  const agentFailure = { ...h.context, paseo: { ...h.context.paseo, agents: { ...h.context.paseo.agents,
+    ref: () => ({ refresh: async () => { throw new Error("agent missing"); } }),
+  } } } as unknown as AgentToolContext;
+  for (const context of [configFailure, listFailure, workspaceFailure]) {
+    const result = await h.tool.execute(coderInput, context);
+    assert.equal(result.isError, true);
+    assert.match(result.text!, /failed/);
+    assert.doesNotMatch(result.text!, /连续创建失败/);
+  }
+  const reviewerInput = { ...input, profileId: advisor.id, reviewingAgentId: "missing" };
+  assert.match((await h.tool.execute(reviewerInput, agentFailure)).text!, /找不到或无法读取.*missing.*agent missing/);
+  h.setSettings({ maxActiveWorkers: 0 });
+  assert.match((await h.tool.execute({ ...input, profileId: advisor.id }, listFailure)).text!, /list failed/);
+  assert.equal(h.createCalls(), 0);
+  h.failCreate();
+  assert.match((await h.tool.execute(coderInput, h.context)).text!, /失败 1 次/);
+  assert.match((await h.tool.execute({ ...reviewerInput, allowSameModelFamily: true }, h.context)).text!, /失败 1 次/);
+  const nonError = harness({ ...parent, workspaceId: null });
+  const context = { ...nonError.context, paseo: { ...nonError.context.paseo,
+    agents: { ...nonError.context.paseo.agents, create: async () => { throw "provider offline"; } },
+  } } as unknown as AgentToolContext;
+  const result = await nonError.tool.execute(input, context);
+  assert.equal(result.isError, true);
+  assert.match(result.text!, /provider offline\n当前连续创建失败 1 次/);
+});
+
+test("并发上限按父级或 dispatcher 标签去重，截断列表保守拦截 detached 且不触发熔断", async () => {
+  const h = harness();
+  h.setSettings({ maxActiveWorkers: 2, circuitBreakerThreshold: 1 });
+  const dispatched = worker("detached", { labels: { "profile-dispatch.dispatcher": parent.id, "profile-dispatch.profile": "reviewer" } });
+  const both = worker("both", { labels: { "paseo.parent-agent-id": parent.id, "profile-dispatch.dispatcher": parent.id } });
+  h.setAgents([dispatched, dispatched, worker("other", { labels: { "profile-dispatch.dispatcher": "other" } }),
+    worker("archived", { archivedAt: "now", labels: dispatched.labels }),
+    worker("idle", { status: "idle", labels: dispatched.labels })]);
+  assert.equal((await h.tool.execute({ ...input, detached: true }, h.context)).isError, undefined);
+  h.setAgents([dispatched, both, both]);
+  assert.match((await h.tool.execute(input, h.context)).text!, /上限 2（当前 2）/);
+  h.setAgents([]);
+  h.setHasMore(true);
+  const truncated = await h.tool.execute({ ...input, detached: true }, h.context);
+  assert.equal(truncated.isError, true);
+  assert.match(truncated.text!, /列表已截断.*hasMore.*保守.*等待完成或清理/);
+  assert.equal(h.createCalls(), 1);
+  h.setHasMore(false);
+  h.failCreate();
+  assert.match((await h.tool.execute(input, h.context)).text!, /失败 1 次/);
+  h.setSettings({ maxActiveWorkers: 0, circuitBreakerThreshold: 0 });
+  h.setHasMore(true);
+  h.failCreate(false);
+  assert.equal((await h.tool.execute({ ...input, detached: true }, h.context)).isError, undefined);
+});
+
+test("同派发者跨工具实例串行检查，在途创建/列表延迟不会突破上限，按父 ID 隔离", async () => {
+  const h = harness();
+  h.setSettings({ maxActiveWorkers: 1 });
+  let started!: () => void;
+  let release!: () => void;
+  const creating = new Promise<void>((resolve) => { started = resolve; });
+  const blockedCreate = new Promise<void>((resolve) => { release = resolve; });
+  let creates = 0;
+  const context = { ...h.context, paseo: { ...h.context.paseo, workspaces: { ref: () => ({
+    agents: { create: async () => { creates++; started(); await blockedCreate; return { id: "delayed-child" }; } },
+  }) } } } as unknown as AgentToolContext;
+  const secondTool = createProfileDispatchTool(async () => dispatchSettingsSchema.parse({ maxActiveWorkers: 1 }), h.breaker, h.concurrencyGuard);
+  const first = h.tool.execute({ ...input, detached: true }, context);
+  const second = secondTool.execute({ ...input, detached: true, workspaceId: "another-workspace" }, context);
+  await creating;
+  assert.equal(h.listCalls.length, 1);
+  assert.equal(creates, 1);
+  // 其他父 Agent 无需等待这个队列。
+  assert.equal((await secondTool.execute(input, { ...h.context, agent: { ...parent, id: "other-parent" } })).isError, undefined);
+  release();
+  assert.equal((await first).isError, undefined);
+  const denied = await second;
+  assert.equal(denied.isError, true);
+  assert.match(denied.text!, /上限 1（当前 1）.*等待完成/s);
+  assert.match(denied.text!, /delayed-child.*reviewer.*initializing/s);
+  assert.equal(creates, 1);
+  assert.equal(h.listCalls.length, 3);
+  // 批次结束释放队列和临时名额，后续以 SDK 列表为准。
+  assert.equal((await h.tool.execute(input, h.context)).isError, undefined);
+});
+
+test("串行队列创建失败释放名额，已返回 idle 的 Worker 不占名额，0 关闭上限", async () => {
+  const h = harness();
+  h.setSettings({ maxActiveWorkers: 1 });
+  let attempts = 0;
+  const context = { ...h.context, paseo: { ...h.context.paseo, workspaces: { ref: () => ({
+    agents: { create: async () => {
+      if (++attempts === 1) throw new Error("temporary failure");
+      return { id: `idle-${attempts}`, status: "idle" };
+    } },
+  }) } } } as unknown as AgentToolContext;
+  const results = await Promise.all([h.tool.execute(input, context), h.tool.execute(input, context), h.tool.execute(input, context)]);
+  assert.match(results[0].text!, /temporary failure.*失败 1 次/s);
+  assert.equal(results[1].isError, undefined);
+  assert.equal(results[2].isError, undefined);
+  assert.equal(attempts, 3);
+  h.setSettings({ maxActiveWorkers: 0 });
+  const unbounded = await Promise.all([h.tool.execute(input, h.context), h.tool.execute({ ...input, detached: true }, h.context)]);
+  assert.ok(unbounded.every((result) => result.isError === undefined));
+});
+
+test("SDK 已返回成功创建者时去重计数，且最新 idle 状态释放本批次临时名额", async () => {
+  const h = harness();
+  h.setSettings({ maxActiveWorkers: 2 });
+  let creates = 0;
+  const context = { ...h.context, paseo: { ...h.context.paseo, workspaces: { ref: () => ({
+    agents: { create: async () => {
+      creates++;
+      h.setAgents([worker("created", { status: creates === 1 ? "running" : "idle",
+        labels: { "profile-dispatch.dispatcher": parent.id } })]);
+      return { id: "created", status: "running" };
+    } },
+  }) } } } as unknown as AgentToolContext;
+  const results = await Promise.all([h.tool.execute(input, context), h.tool.execute(input, context)]);
+  assert.ok(results.every((result) => result.isError === undefined));
+  assert.equal(creates, 2);
+  const singleSlot = harness();
+  singleSlot.setSettings({ maxActiveWorkers: 1 });
+  let idleCreates = 0;
+  const idleContext = { ...singleSlot.context, paseo: { ...singleSlot.context.paseo, workspaces: { ref: () => ({
+    agents: { create: async () => {
+      idleCreates++;
+      singleSlot.setAgents([worker("finished", { status: "idle", labels: { "profile-dispatch.dispatcher": parent.id } })]);
+      return { id: "finished", status: "running" };
+    } },
+  }) } } } as unknown as AgentToolContext;
+  const idleResults = await Promise.all([singleSlot.tool.execute(input, idleContext), singleSlot.tool.execute(input, idleContext)]);
+  assert.ok(idleResults.every((result) => result.isError === undefined));
+  assert.equal(idleCreates, 2);
+});
+
+test("DSH 真实两段数组模型触发跨家族校验，未知通道不会屏蔽 deepseek", async () => {
+  const h = harness();
+  const model = '["channel-a","gateway-alt/vendor/deepseek-v3-fast"]';
+  h.setProfiles([{ ...crReviewer, provider: "dsh", model }]);
+  h.setAgents([worker("deepseek", { provider: "dsh", model, status: "idle" })]);
+  const result = await h.tool.execute({ ...input, profileId: "cr-reviewer", reviewingAgentId: "deepseek" }, h.context);
+  assert.equal(result.isError, true);
+  assert.match(result.text!, /deepseek 模型家族/);
+  assert.equal(h.createCalls(), 0);
+});
+
+test("custom provider 继承受限额度前缀，显式授权放行且不改变模型", async () => {
+  const h = harness();
+  h.setProviders({ child: { extends: "middle" }, middle: { extends: "quota-proxy" }, quota-proxy: { extends: "child" } });
+  const custom = { ...input, profileId: "custom", customReason: "指定模型", customProvider: "child/gpt" };
+  assert.match((await h.tool.execute(custom, h.context)).text!, /受限额度前缀 quota-proxy/);
+  assert.equal(h.listCalls.length, 0);
+  assert.equal((await h.tool.execute({ ...custom, allowBlockedQuotaPrefix: true }, h.context)).isError, undefined);
+  assert.equal(h.creations[0].options.config.provider, "child/gpt");
+});
+
+test("create 用户中断不递增失败计数且队列释放，已有失败记录保留", async () => {
+  const h = harness({ ...parent, workspaceId: null });
+  h.setSettings({ circuitBreakerThreshold: 3 });
+  h.failCreate();
+  assert.match((await h.tool.execute(input, h.context)).text!, /失败 1 次/);
+  const controller = new AbortController();
+  const aborted = { ...h.context, signal: controller.signal, paseo: { ...h.context.paseo,
+    agents: { ...h.context.paseo.agents, create: async () => { controller.abort(); throw new Error("cancelled"); } },
+  } } as unknown as AgentToolContext;
+  assert.deepEqual(await h.tool.execute(input, aborted), { isError: true, text: "cancelled" });
+  assert.match((await h.tool.execute(input, h.context)).text!, /失败 2 次/);
+  h.failCreate(false);
+  assert.equal((await h.tool.execute(input, h.context)).isError, undefined);
+});
+
+test("熔断优先于列表、workspace 和审查 refresh 网络调用", async () => {
+  const h = harness();
+  h.setProfiles([coder, advisor]);
+  h.setSettings({ circuitBreakerThreshold: 1 });
+  h.failCreate();
+  const asReviewer = { ...input, profileId: advisor.id, reviewingAgentId: "target" };
+  await h.tool.execute(coderInput, h.context);
+  await h.tool.execute({ ...asReviewer, allowSameModelFamily: true }, h.context);
+  const calls = [h.listCalls.length, h.refreshCalls.length, h.agentRefreshCalls.length, h.createCalls()];
+  assert.match((await h.tool.execute(coderInput, h.context)).text!, /已熔断/);
+  assert.match((await h.tool.execute(asReviewer, h.context)).text!, /已熔断/);
+  assert.deepEqual([h.listCalls.length, h.refreshCalls.length, h.agentRefreshCalls.length, h.createCalls()], calls);
+});
+
+test("metadata 审计只记录启用的逃生项，false 和未传开关不写入", async () => {
+  const h = harness();
+  const overrides = { allowBlockedQuotaPrefix: true, allowMainCheckout: true, allowSameModelFamily: true, resetCircuitBreaker: true };
+  assert.equal((await h.tool.execute({ ...input, profileId: "custom", customProvider: "codex/quota-proxy/gpt", customReason: "用户授权", ...overrides }, h.context)).isError, undefined);
+  assert.deepEqual((h.creations[0].options.metadata!.profileDispatch as Record<string, unknown>).overrides, overrides);
+  assert.equal((await h.tool.execute({ ...input, allowMainCheckout: true, allowSameModelFamily: false, resetCircuitBreaker: false }, h.context)).isError, undefined);
+  assert.deepEqual((h.creations[1].options.metadata!.profileDispatch as Record<string, unknown>).overrides, { allowMainCheckout: true });
+  assert.equal((await h.tool.execute({ ...input, allowMainCheckout: false, allowSameModelFamily: false, resetCircuitBreaker: false }, h.context)).isError, undefined);
+  assert.equal("overrides" in (h.creations[2].options.metadata!.profileDispatch as Record<string, unknown>), false);
 });

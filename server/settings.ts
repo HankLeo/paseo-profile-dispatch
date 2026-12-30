@@ -4,6 +4,14 @@ import { z } from "zod";
 
 export const dispatchSettingsSchema = z.object({
   disableTopLevelMagentSubagents: z.boolean().default(false),
+  blockedModelPrefixes: z.array(z.string().trim().min(1).refine((prefix) => /[^/\s]/.test(prefix),
+    "额度前缀不能只包含 /")).default(["restricted-vendor/", "quota-proxy/"]),
+  maxActiveWorkers: z.number().int().min(0).default(4),
+  blockWritableMainCheckout: z.boolean().default(true),
+  enforceCrossFamilyReview: z.boolean().default(true),
+  circuitBreakerThreshold: z.number().int().min(0).default(3),
+  circuitBreakerCooldownMs: z.number().int().min(1000).default(10 * 60 * 1000),
+  fallbackProfiles: z.record(z.string(), z.string()).default({ "deep-coder": "fast-coder" }),
 });
 
 export type DispatchSettings = z.output<typeof dispatchSettingsSchema>;

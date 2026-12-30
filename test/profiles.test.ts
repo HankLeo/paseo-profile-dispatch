@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AgentToolDefinition, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
-import { buildLaunch, dispatchInputSchema, formatProfiles, isAcpProvider, parseProvider, resolveProfile } from "../server/profiles";
+import { buildLaunch, dispatchInputSchema, formatProfiles, isAcpProvider, parseProvider, providerInheritanceChain, resolveProfile } from "../server/profiles";
 import { isWorker, prepareAgentOpen } from "../server/opening";
 import { dispatchSettingsSchema, readDispatchSettings, readOpenSettings } from "../server/settings";
+import { assertQuotaAllowed, detectModelFamily, DispatchCircuitBreaker, isReadOnlyProfile } from "../server/guardrails";
 
 const settings = dispatchSettingsSchema.parse({});
 const input = { profileId: "reviewer", title: "审查", initialPrompt: "请审查" };
@@ -14,14 +15,144 @@ const profile = {
 };
 const config = { agentProfiles: [profile], providers: {} };
 
+test("host 护栏设置完整默认值、关闭开关和校验边界，允许旧额外字段", () => {
+  assert.deepEqual(settings, {
+    disableTopLevelMagentSubagents: false, blockedModelPrefixes: ["restricted-vendor/", "quota-proxy/"],
+    maxActiveWorkers: 4, blockWritableMainCheckout: true, enforceCrossFamilyReview: true,
+    circuitBreakerThreshold: 3, circuitBreakerCooldownMs: 600000, fallbackProfiles: { "deep-coder": "fast-coder" },
+  });
+  assert.deepEqual(dispatchSettingsSchema.parse({ legacyField: true }), settings);
+  const disabled = { blockedModelPrefixes: [], maxActiveWorkers: 0, blockWritableMainCheckout: false,
+    enforceCrossFamilyReview: false, circuitBreakerThreshold: 0, circuitBreakerCooldownMs: 1000, fallbackProfiles: {} };
+  assert.deepEqual(dispatchSettingsSchema.parse(disabled), { ...settings, ...disabled });
+  for (const patch of [{ blockedModelPrefixes: [""] }, { blockedModelPrefixes: "quota-proxy/" },
+    { blockedModelPrefixes: ["   "] }, { blockedModelPrefixes: [" / "] }, { blockedModelPrefixes: ["///"] }, { blockedModelPrefixes: ["/ /"] },
+    { maxActiveWorkers: -1 }, { maxActiveWorkers: 1.5 }, { circuitBreakerThreshold: -1 },
+    { circuitBreakerThreshold: 1.5 }, { circuitBreakerCooldownMs: 999 }, { circuitBreakerCooldownMs: 1000.5 },
+    { fallbackProfiles: { coder: 1 } }, { blockWritableMainCheckout: "true" }, { enforceCrossFamilyReview: 1 }]) {
+    assert.equal(dispatchSettingsSchema.safeParse(patch).success, false);
+  }
+  assert.deepEqual(dispatchSettingsSchema.parse({ blockedModelPrefixes: [" quota-proxy/ "] }).blockedModelPrefixes, ["quota-proxy/"]);
+});
+
+test("稀缺额度大小写、路径段、子串、DSH JSON 与非法 JSON 均拦截，具名和显式授权豁免", () => {
+  const custom = { ...input, profileId: "custom", customReason: "任务", customProvider: "codex/gpt" };
+  const resolved = { provider: "codex", model: "gpt" };
+  for (const customProvider of ["RESTRICTED-VENDOR/gpt", "codex/vendor/Quota-Proxy/gpt", "codex/quota-proxy",
+    "codex/prefix-quota-proxy/gpt"]) {
+    assert.throws(() => assertQuotaAllowed({ ...custom, customProvider }, resolved, settings), /用户明确授权.*allowBlockedQuotaPrefix: true.*customReason/);
+  }
+  for (const model of ['["gpt", "Restricted-Vendor/gpt"]', '["quota-proxy', 'vendor/QUOTA-PROXY/gpt',
+    String.raw`["gpt", "quota-proxy\u002fgpt", 12]`]) {
+    assert.throws(() => assertQuotaAllowed(custom, { provider: "dsh", model }, settings), /受限额度/);
+  }
+  assert.throws(() => assertQuotaAllowed(custom, { provider: "quota-proxy", model: "gpt" }, settings), /quota-proxy/);
+  for (const patch of [{ allowBlockedQuotaPrefix: true }, { profileId: "deep-coder" }]) {
+    assert.doesNotThrow(() => assertQuotaAllowed({ ...custom, ...patch }, { provider: "codex", model: "quota-proxy/gpt" }, settings));
+  }
+  for (const model of [undefined, "gpt", '["deepseek", 1]', '["gpt', "quota-proxyish/gpt"]) {
+    assert.doesNotThrow(() => assertQuotaAllowed(custom, { provider: "dsh", model }, settings));
+  }
+  assert.doesNotThrow(() => assertQuotaAllowed(custom, { provider: "quota-proxy" }, { ...settings, blockedModelPrefixes: [] }));
+  assert.throws(() => assertQuotaAllowed(custom, { provider: "codex", model: "vendor/limited/gpt" },
+    { ...settings, blockedModelPrefixes: ["LIMITED/"] }), /LIMITED/);
+});
+
+test("只读按模式、sandbox 或角色识别，线上 advisor-gpt full-access 仍豁免", () => {
+  for (const modeId of ["plan", "PLAN", "Read-Only", "READONLY", "READ_ONLY"]) {
+    assert.equal(isReadOnlyProfile("custom", { provider: "codex", modeId }), true);
+  }
+  assert.equal(isReadOnlyProfile("custom", { provider: "codex", options: { sandbox_mode: "read-only" } }), true);
+  for (const profileId of ["cr-reviewer", "scout", "architect", "deep-research", "advisor-gpt", "advisor-glm"]) {
+    assert.equal(isReadOnlyProfile(profileId, { provider: "codex", modeId: "full-access" }), true);
+  }
+  for (const profileId of ["fast-coder", "deep-coder", "verifier", "custom", "advisor"]) {
+    assert.equal(isReadOnlyProfile(profileId, { provider: "codex", options: { sandbox_mode: "workspace-write" } }), false);
+  }
+});
+
+test("额度继承链兼容 raw/SDK/混合结构、防环与无效 extends，授权和具名仍豁免", () => {
+  const custom = { ...input, profileId: "custom", customProvider: "child/gpt", customReason: "任务" };
+  const resolved = { provider: "child", model: "gpt" };
+  const mixed = { ...config, agents: { providers: { child: { extends: "middle" } } },
+    providers: { middle: { extends: "quota-proxy" }, quota-proxy: { extends: "child" } } };
+  assert.deepEqual(providerInheritanceChain("child", mixed), ["child", "middle", "quota-proxy"]);
+  for (const daemon of [mixed,
+    { ...config, providers: { child: { extends: "middle" }, middle: { extends: "Restricted-Vendor" } } },
+    { ...config, agents: { providers: { child: { extends: " QUOTA-PROXY " } } } },
+  ]) {
+    assert.throws(() => assertQuotaAllowed(custom, resolved, settings, daemon), /受限额度/);
+    assert.doesNotThrow(() => assertQuotaAllowed({ ...custom, allowBlockedQuotaPrefix: true }, resolved, settings, daemon));
+    assert.doesNotThrow(() => assertQuotaAllowed({ ...custom, profileId: "deep-coder" }, resolved, settings, daemon));
+  }
+  const invalidProviders: Record<string, { extends: unknown }>[] = [
+    { child: { extends: "child" } }, { child: { extends: "middle" }, middle: { extends: "child" } },
+    { child: { extends: 1 } }, { child: { extends: " " } },
+  ];
+  for (const providers of invalidProviders) {
+    assert.doesNotThrow(() => assertQuotaAllowed(custom, resolved, settings, { ...config, agents: { providers } }));
+  }
+});
+
+test("模型家族覆盖三台 host 的多段路径、后缀、DSH JSON、默认值及未知边界", () => {
+  const cases: [string, string | null | undefined, string | null][] = [
+    ["codex", "vendor/gateway-ide/ide/gpt-5.1-pro", "gpt"],
+    ["magent", "vendor/GPT-5.1[1m]", "gpt"], ["claude", "CLAUDE-opus[1m]", "claude"],
+    ["dsh", '["vendor/DeepSeek-v3", "deepseek-v3-fast"]', "deepseek"],
+    ["magent", "GLM-4", "glm"], ["magent", "Kimi-k2", "kimi"], ["magent", "moonshot/k2", "kimi"],
+    ["magent", "gemini-3", "gemini"], ["magent", "MiniMax-m2", "minimax"],
+    ["magent", "LongCat-flash", "longcat"], ["magent", "Qwen3", "qwen"], ["magent", "grok-4", "grok"],
+    ["codex", "o1", "gpt"], ["codex", "vendor/o3-mini", "gpt"], ["codex", "o4[1m]", "gpt"],
+    ["codex", "foo1", null], ["codex", "o3foo", null], ["codex", "o4plus", null],
+    ["CODEX", null, "gpt"], ["codex", "DEFAULT", "gpt"], ["DSH", undefined, "deepseek"],
+    ["dsh", "default", "deepseek"], ["magent", "default", null], ["magent", "", null],
+    ["codex", "unrecognized", null], ["dsh", "[]", null], ["dsh", '["gpt", "claude"]', null],
+    ["dsh", '["deepseek", "unknown"]', "deepseek"], ["dsh", '["deepseek', "deepseek"],
+    ["dsh", '["channel-a","gateway-alt/vendor/deepseek-v3-fast"]', "deepseek"],
+    ["dsh", '["channel-a", "unknown"]', null], ["dsh", '["unknown", "gpt", "claude"]', null],
+    ["dsh", String.raw`["\u0047PT-6.1"]`, "gpt"],
+  ];
+  for (const [provider, model, expected] of cases) {
+    assert.equal(detectModelFamily(provider, model), expected, JSON.stringify({ provider, model }));
+  }
+});
+
+test("熔断纯状态支持阈值、冷却边界、重置、scope 隔离和降级 notes 摘要", () => {
+  let now = 0;
+  const breaker = new DispatchCircuitBreaker(() => now);
+  const daemon = { providers: {}, agentProfiles: [{ ...profile, id: "fast-coder", name: "快速编码", notes: "x".repeat(200) }] };
+  const key = "workspace::deep-coder";
+  for (let count = 1; count <= 3; count++) {
+    assert.doesNotThrow(() => breaker.assertAllowed(key, "deep-coder", settings, daemon));
+    const message = breaker.recordFailure(key, "provider unavailable", "deep-coder", settings, daemon);
+    assert.match(message, new RegExp(`连续创建失败 ${count} 次`));
+    assert.match(message, /fast-coder.*快速编码/);
+    assert.equal(message.includes("x".repeat(161)), false);
+  }
+  assert.throws(() => breaker.assertAllowed(key, "deep-coder", settings, daemon), /失败 3 次.*熔断.*600 秒.*provider unavailable.*resetCircuitBreaker/);
+  assert.doesNotThrow(() => breaker.assertAllowed("other::deep-coder", "deep-coder", settings, daemon));
+  assert.doesNotThrow(() => breaker.assertAllowed(key, "deep-coder", { ...settings, circuitBreakerThreshold: 0 }, daemon));
+  now = 599999;
+  assert.throws(() => breaker.assertAllowed(key, "deep-coder", settings, daemon), /1 秒/);
+  now = 600000;
+  assert.doesNotThrow(() => breaker.assertAllowed(key, "deep-coder", settings, daemon));
+  assert.match(breaker.recordFailure(key, new Error("retry"), "deep-coder", settings, daemon), /失败 1 次/);
+  breaker.reset(key);
+  assert.match(breaker.recordFailure(key, "retry", "deep-coder", settings, { providers: {}, agentProfiles: [] }), /失败 1 次.*fast-coder.*未配置/);
+  assert.doesNotMatch(breaker.recordFailure("custom", "retry", "custom", settings, daemon), /降级 Profile/);
+});
+
 test("严格校验输入必填字段、长度、类型与未知字段", () => {
   assert.equal(dispatchInputSchema.safeParse(input).success, true);
   for (const patch of [{ profileId: "" }, { title: "x".repeat(61) }, { initialPrompt: "" },
     { workspaceId: "" }, { detached: "false" }, { labels: { tag: 1 } }, { features: {} },
-    { subscribe: true }, { allowBlockedQuotaPrefix: true }]) {
+    { subscribe: true }, { allowBlockedQuotaPrefix: "true" }, { allowMainCheckout: 1 },
+    { reviewingAgentId: "" }, { allowSameModelFamily: "false" }, { resetCircuitBreaker: 0 }]) {
     assert.equal(dispatchInputSchema.safeParse({ ...input, ...patch }).success, false);
   }
   assert.equal(dispatchInputSchema.safeParse({ ...input, customOptions: { nested: { allowed: true } } }).success, true);
+  assert.equal(dispatchInputSchema.safeParse({ ...input, allowBlockedQuotaPrefix: false, allowMainCheckout: true,
+    reviewingAgentId: "coder", allowSameModelFamily: false, resetCircuitBreaker: true }).success, true);
 });
 
 test("解析 Profile 精确保留模型、只读模式、思考、系统提示与 options", () => {
@@ -49,6 +180,7 @@ test("具名 Profile 拒绝每一种 custom 覆盖（包含空值）", () => {
   for (const patch of [
     { customReason: "覆盖" }, { customProvider: "codex/model" }, { customModeId: "" },
     { customThinkingOptionId: "" }, { customSystemPrompt: "" }, { customOptions: {} },
+    { allowBlockedQuotaPrefix: true }, { allowBlockedQuotaPrefix: false },
   ]) {
     assert.throws(() => resolveProfile(dispatchInputSchema.parse({ ...input, ...patch }), config), /禁止混用 custom/);
   }
@@ -120,8 +252,9 @@ test("ACP 前置非空系统提示同时保留 config；非 ACP 保持原始 pro
   assert.throws(() => buildLaunch("custom", { provider: "codex", options: { invalid: () => {} } }, "task", config));
 });
 
-test("开关默认关闭，兼容旧设置额外键，后台与 Worker 不注入工具且完全不修改环境", () => {
-  assert.deepEqual(dispatchSettingsSchema.parse({ blockedModelPrefixes: ["quota-proxy/"] }), { disableTopLevelMagentSubagents: false });
+test("子代理开关默认关闭，兼容旧设置额外键，后台与 Worker 不注入工具且完全不修改环境", () => {
+  assert.deepEqual(dispatchSettingsSchema.parse({ legacySetting: true, blockedModelPrefixes: ["quota-proxy/"] }),
+    { ...settings, blockedModelPrefixes: ["quota-proxy/"] });
   const request: PluginSessionOpenRequest = {
     agentId: "root", workspaceId: "workspace", provider: "magent", cwd: "/project", reason: "create",
     purpose: "interactive", title: "root", background: false, labels: {}, metadata: {},

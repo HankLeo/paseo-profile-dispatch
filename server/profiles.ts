@@ -16,13 +16,26 @@ export const dispatchInputSchema = z.strictObject({
   customThinkingOptionId: z.string().optional(),
   customSystemPrompt: z.string().optional(),
   customOptions: z.record(z.string(), z.unknown()).optional(),
+  allowBlockedQuotaPrefix: z.boolean().optional().describe(
+    "仅 custom 可传；用户明确授权受限额度后设 true，并在 customReason 中说明。",
+  ),
+  allowMainCheckout: z.boolean().optional().describe(
+    "用户明确要求直接修改当前 Git 主 checkout 时设 true。",
+  ),
+  reviewingAgentId: z.string().min(1).optional(),
+  allowSameModelFamily: z.boolean().optional().describe(
+    "确需同模型家族审查时设 true，跳过跨家族校验。",
+  ),
+  resetCircuitBreaker: z.boolean().optional().describe(
+    "排查创建失败后设 true，重置当前 workspace/cwd 与 Profile 的熔断状态。",
+  ),
 });
 
 export type DispatchInput = z.output<typeof dispatchInputSchema>;
 export type DaemonConfig = Awaited<ReturnType<PaseoApi["config"]["get"]>>["config"];
 export type Profile = NonNullable<DaemonConfig["agentProfiles"]>[number];
 type ProviderDefinition = { extends?: unknown };
-type ProfileConfig = Pick<DaemonConfig, "agentProfiles" | "providers"> & {
+export type ProfileConfig = Pick<DaemonConfig, "agentProfiles" | "providers"> & {
   agents?: { providers?: Record<string, ProviderDefinition> };
 };
 
@@ -61,7 +74,7 @@ export function resolveProfile(
   const reservedLabels = Object.keys(input.labels ?? {}).filter((key) => key.startsWith("paseo."));
   if (reservedLabels.length) throw new Error(`禁止覆盖 paseo.* 系统标签：${reservedLabels.join(", ")}`);
   if (input.profileId !== "custom") {
-    const customFields = Object.keys(input).filter((key) => key.startsWith("custom"));
+    const customFields = Object.keys(input).filter((key) => key.startsWith("custom") || key === "allowBlockedQuotaPrefix");
     if (customFields.length) throw new Error(`具名 Profile 禁止混用 custom 覆盖参数：${customFields.join(", ")}`);
     const profiles = daemonConfig.agentProfiles ?? [];
     const profile = profiles.find((profile) => profile.id === input.profileId);
@@ -87,19 +100,22 @@ export function resolveProfile(
   };
 }
 
-export function isAcpProvider(provider: string, daemonConfig: ProfileConfig): boolean {
+export function providerInheritanceChain(provider: string, daemonConfig: ProfileConfig): string[] {
   // config.get() 在 0.22.4 将 agents.providers 展平为 providers。
   const seen = new Set<string>();
   let current = provider;
   while (!seen.has(current)) {
-    if (["acp", "magent", "dsh"].includes(current)) return true;
     seen.add(current);
     const parent = daemonConfig.agents?.providers?.[current]?.extends
       ?? daemonConfig.providers?.[current]?.extends;
-    if (typeof parent !== "string" || !parent.trim()) return false;
+    if (typeof parent !== "string" || !parent.trim()) break;
     current = parent.trim();
   }
-  return false;
+  return [...seen];
+}
+
+export function isAcpProvider(provider: string, daemonConfig: ProfileConfig): boolean {
+  return providerInheritanceChain(provider, daemonConfig).some((ancestor) => ["acp", "magent", "dsh"].includes(ancestor));
 }
 
 export function buildLaunch(profileId: string, profile: ResolvedProfile, initialPrompt: string, daemonConfig: ProfileConfig) {
