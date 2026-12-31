@@ -153,7 +153,7 @@ test("runner 注入统一非交互 env/timeout/signal，异常清理临时索引
   assert.ok(indexPath); await assert.rejects(readFile(indexPath), { code: "ENOENT" });
   const results = await Promise.all([h.execute({ action: "keep" }), createWorkspaceCheckpointTool().execute({ action: "keep" }, h.context)]);
   assert.ok(results.every((result) => !result.isError));
-  assert.deepEqual(results.map((result) => (result.structuredContent as { ref: string }).ref.slice(-4)), ["0001", "0002"]);
+  assert.deepEqual(results.map((result) => (result.structuredContent as { ref: string }).ref.slice(-4)).sort(), ["0001", "0002"]);
 });
 
 test("keep 记录分支；切分支后 undo 拒绝且不改写 other 的分支、索引和文件", async (t) => {
