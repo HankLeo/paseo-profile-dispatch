@@ -19,17 +19,18 @@ test("host 护栏设置完整默认值、关闭开关和校验边界，允许旧
   assert.deepEqual(settings, {
     disableTopLevelMagentSubagents: false, blockedModelPrefixes: ["restricted-vendor/", "quota-proxy/"],
     maxActiveWorkers: 4, blockWritableMainCheckout: true, enforceCrossFamilyReview: true,
+    requirePlanForMultiWorker: true,
     circuitBreakerThreshold: 3, circuitBreakerCooldownMs: 600000, fallbackProfiles: { "deep-coder": "fast-coder" },
   });
   assert.deepEqual(dispatchSettingsSchema.parse({ legacyField: true }), settings);
   const disabled = { blockedModelPrefixes: [], maxActiveWorkers: 0, blockWritableMainCheckout: false,
-    enforceCrossFamilyReview: false, circuitBreakerThreshold: 0, circuitBreakerCooldownMs: 1000, fallbackProfiles: {} };
+    enforceCrossFamilyReview: false, requirePlanForMultiWorker: false, circuitBreakerThreshold: 0, circuitBreakerCooldownMs: 1000, fallbackProfiles: {} };
   assert.deepEqual(dispatchSettingsSchema.parse(disabled), { ...settings, ...disabled });
   for (const patch of [{ blockedModelPrefixes: [""] }, { blockedModelPrefixes: "quota-proxy/" },
     { blockedModelPrefixes: ["   "] }, { blockedModelPrefixes: [" / "] }, { blockedModelPrefixes: ["///"] }, { blockedModelPrefixes: ["/ /"] },
     { maxActiveWorkers: -1 }, { maxActiveWorkers: 1.5 }, { circuitBreakerThreshold: -1 },
     { circuitBreakerThreshold: 1.5 }, { circuitBreakerCooldownMs: 999 }, { circuitBreakerCooldownMs: 1000.5 },
-    { fallbackProfiles: { coder: 1 } }, { blockWritableMainCheckout: "true" }, { enforceCrossFamilyReview: 1 }]) {
+    { fallbackProfiles: { coder: 1 } }, { blockWritableMainCheckout: "true" }, { enforceCrossFamilyReview: 1 }, { requirePlanForMultiWorker: "true" }]) {
     assert.equal(dispatchSettingsSchema.safeParse(patch).success, false);
   }
   assert.deepEqual(dispatchSettingsSchema.parse({ blockedModelPrefixes: [" quota-proxy/ "] }).blockedModelPrefixes, ["quota-proxy/"]);
@@ -147,7 +148,7 @@ test("严格校验输入必填字段、长度、类型与未知字段", () => {
   for (const patch of [{ profileId: "" }, { title: "x".repeat(61) }, { initialPrompt: "" },
     { workspaceId: "" }, { detached: "false" }, { labels: { tag: 1 } }, { features: {} },
     { subscribe: true }, { allowBlockedQuotaPrefix: "true" }, { allowMainCheckout: 1 },
-    { reviewingAgentId: "" }, { allowSameModelFamily: "false" }, { resetCircuitBreaker: 0 }]) {
+    { reviewingAgentId: "" }, { allowSameModelFamily: "false" }, { resetCircuitBreaker: 0 }, { planTaskId: "  " }, { skipPlan: "true" }]) {
     assert.equal(dispatchInputSchema.safeParse({ ...input, ...patch }).success, false);
   }
   assert.equal(dispatchInputSchema.safeParse({ ...input, customOptions: { nested: { allowed: true } } }).success, true);

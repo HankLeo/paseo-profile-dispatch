@@ -1,8 +1,8 @@
-`paseo-profile-dispatch` 是仅在 daemon 运行的 Paseo 插件，为支持插件工具的顶层 Agent 提供 `create_agent_from_profile`，按 daemon 配置的 `agentProfiles` 派发 Worker。
+`paseo-profile-dispatch` 是仅在 daemon 运行的 Paseo 插件，为支持插件工具的顶层 Agent 提供 `create_agent_from_profile`（按 Profile 派发）、`manage_plan`（轻量任务图与审查反馈）和 `workspace_checkpoint`（宿主 ScopeCheck 与隐藏 Git Ref 检查点）。仅使用 Node 内置模块和已有 SDK / `zod`，没有新增 npm 依赖。
 
 每次派发通过 SDK 读取最新 daemon 配置中的 `agentProfiles` 与 provider 定义，保留 Profile 的模型、模式、思考选项、系统提示和 provider options。对直接或间接继承 ACP 的 provider（包括 `magent`、`dsh`），插件会将非空系统提示前置到本次初始任务中，同时保留配置字段；对原生支持系统提示的 provider（如 `codex`、`opencode`、`claude`）保持原始任务文本不变。
 
-插件要求 Paseo 0.22.4 或更新版本，目标 provider 需要已配置且可用。工具仅操作当前宿主机，可指定已有 workspace，省略时使用父 Agent 的 workspace；没有 workspace 时使用父 Agent 的工作目录。经插件派发的 Worker（包括 detached Worker）不会获得本插件的派发工具，且插件不修改其原生子代理环境。
+插件要求 Paseo 0.22.4 或更新版本，目标 provider 需要已配置且可用。工具仅操作当前宿主机，可指定已有 workspace，省略时使用父 Agent 的 workspace；派发没有 workspace 时使用父 Agent 的工作目录。经插件派发的 Worker（包括 detached Worker）以及 background 会话完全不注入这三个工具，且插件不修改 Worker 的原生子代理环境。
 
 host 设置文档 `dispatch` 使用带默认值的对象 schema，兼容旧配置中的额外字段；三台 Paseo host（本机 Mac、线上 8C16G 沙箱、Hank's MacBook Pro）各自读取本机设置和 Profile，无需修改已有 Profile 的模型、权限或 provider options。
 
@@ -13,6 +13,7 @@ host 设置文档 `dispatch` 使用带默认值的对象 schema，兼容旧配�
 | `maxActiveWorkers` | `4` | 非负整数；限制同派发者的活跃 Worker（含 detached），`0` 关闭。 |
 | `blockWritableMainCheckout` | `true` | 阻止在 `checkout`/`local_checkout` 派发可写 Profile，不依赖 projectKind。 |
 | `enforceCrossFamilyReview` | `true` | 审查/顾问与被审编码 Worker 必须使用不同已识别模型家族。 |
+| `requirePlanForMultiWorker` | `true` | 目标 workspace 已有未归档可写编码 Worker 时再次派发要求 Plan；首个 Worker 和没有编码 Worker 的纯只读侦察扇出放行。 |
 | `circuitBreakerThreshold` | `3` | 非负整数；连续创建失败达到阈值后熔断，`0` 关闭。 |
 | `circuitBreakerCooldownMs` | `600000`（10 分钟） | 整数且至少 `1000`；熔断冷却期。 |
 | `fallbackProfiles` | `{ "deep-coder": "fast-coder" }` | Profile ID 到降级 Profile ID 的映射；仅建议切换，不自动创建降级 Agent。 |
@@ -28,6 +29,8 @@ host 设置文档 `dispatch` 使用带默认值的对象 schema，兼容旧配�
 | `reviewingAgentId?: string` | 非空的被审编码 Worker ID；优先精确查询，找不到或读取失败明确报错。 |
 | `allowSameModelFamily?: boolean` | 确需同源审查时设为 `true`，跳过跨家族检查。 |
 | `resetCircuitBreaker?: boolean` | 设为 `true`，在派发检查前重置当前 scope 与 Profile 的失败记录。 |
+| `planTaskId?: string` | 已有 Plan 时必填；任务须为 `ready` 或 `failed` 且依赖全部 `done`，成功创建后置 `running`、`attempt += 1`、写入 `agentId` 与 `ownerProfile`。 |
+| `skipPlan?: boolean` | 显式跳过 Plan 关联及多 Worker 约束，写入 `metadata.profileDispatch.overrides`；`true` 时不能同时传 `planTaskId`。无 Plan 时传 `planTaskId` 也明确拒绝。 |
 
 Agent 创建前执行五项硬护栏。设置与 Profile/额度解析后先检查熔断，再进行列表、workspace 和审查目标查询，熔断时避免额外 SDK 网络请求：
 
@@ -40,3 +43,31 @@ Agent 创建前执行五项硬护栏。设置与 Profile/额度解析后先检�
 `create_agent_from_profile` 仅负责按 Profile 创建 Agent（默认绑定父级 `parent`，`detached: true` 时创建独立 Agent），不注册插件自研回调，返回结果中 `subscribed` 为 `false`。创建完成后如需接收完成、异常、权限请求或关闭通知，由父 Agent 调用 Paseo 原生 `subscribe_agent` 建立持久化订阅，其余生命周期、通知投递与结果读取均沿用 Paseo 原生逻辑。
 
 所有 Worker（含 detached）写入 `profile-dispatch.profile` 与 `profile-dispatch.dispatcher` 标签，均覆盖用户同名标签，派发者 ID 不可伪造。启用的逃生开关写入 `metadata.profileDispatch.overrides`（仅 true 项，无开启项时省略）；插件不修改 daemon 的 Profile 或 provider 配置。会话打开和每次派发均读取最新 host 设置；读取失败、无效或超过 2 秒会记录告警并使用完整默认设置。`createProfileDispatchTool()` 零参调用仍兼容，使用默认设置。
+
+`manage_plan` 的所有 action 均要求非空 `workspaceId`（默认当前 workspace），使用严格入参 schema，拒绝未知字段：
+
+| action | 入参与行为 |
+| --- | --- |
+| `init` | `title`、非空 `tasks`；每项含唯一 `id`、`title`、`kind: impl/verify/review`、可选 `deps`、`ownerProfile`、`maxReviewCycles`（默认 3）。所有依赖须存在且无环；通过宿主 refresh 确认 workspace 存在，避免拼错 ID 产生孤儿 Plan。已有 Plan 须显式 `overwrite: true`。无依赖任务为 `ready`，其余为 `pending`。 |
+| `get` | 返回 Plan 及 `readyTaskIds`、`openBlockingFeedback`、`incompleteTaskIds`；无 Plan 返回 `{ exists: false }`。 |
+| `update_task` | `taskId`，可更新 `status`、`summary`、`agentId`、`ownerProfile`。任何任务标 done 均须自身依赖全部 done，且该任务发出的 open blocker/major 已闭环（不限 review 类型）；否则拒绝并列出依赖/FB 编号。完成后自动解锁依赖全完成的 pending 下游并返回 `newlyReadyTaskIds`。 |
+| `add_feedback` | `fromTaskId`、`targetTaskId`、`severity: blocker/major/minor`、`detail`、可选 `location`。编号单调递增 `FB-N`；blocker/major 将目标置 ready 返工，并失效所有传递下游中已完成或待命的任务：依赖全 done 置 ready，否则 pending。例如 impl → verify → review 打回 impl 时，verify/review 均回 pending，避免保留过期 done。来源依赖目标或其他未完成前置时等待复审。目标 attempt 达 maxReviewCycles 时返回明确升级告警。 |
+| `resolve_feedback` | `feedbackId`、`status: open/fixed/verified/wontfix`、可选 `note`（存 resolutionNote）。wontfix 用于误报结单，不计入未闭环阻塞项。返回目标剩余 `openBlockingCount`，全部 fixed/verified/wontfix 后提示发回原审查复审。 |
+| `clear` | 幂等删除该 workspace 的 Plan。 |
+
+Plan 使用 `version: 1` JSON，存于 `$PASEO_HOME/plugin-data/paseo-profile-dispatch/plans/<safeWorkspaceId>.json`。`PASEO_HOME` 支持 `~` 与 `~/`，默认 `~/.paseo`；安全文件名带 workspace ID hash 避免规范化碰撞，目录权限 `0700`、文件 `0600`。临时文件加 rename 原子落盘，按 workspace 的进程内串行锁覆盖更新及派发校验/创建/回写，重启保留数据。派发成功但 Plan 回写失败只返回/记录告警，保留已创建 Agent 的真实结果。
+
+已有 Plan 且未传 `skipPlan: true` 时，所有 Profile 均需 `planTaskId`；缺失会列出 ready 任务，pending/running/done 或未完成依赖会拒绝派发。没有 Plan 时，多 Worker 约束仅在目标 workspace 已存在未归档、非父级、非只读、非 verifier 的编码 Worker 时触发（包括 detached、idle 编码 Worker）；纯只读 scout/advisor 侦察在没有编码 Worker 时可并行派发。Plan 回写不代替订阅或完成判定：主 Agent 仍须原生 `subscribe_agent`，读取结果后用 `update_task`/反馈工具推进闭环。
+
+`workspace.archive.before` 对未完成任务或 open blocker/major 返回 `plan-incomplete` 警告，沿用 Paseo 原生归档确认；无 Plan 或全部闭环不告警。Plan 读取异常或 JSON/schema 损坏返回 `plan-unreadable` 警告，不 reject Hook。`workspace.archive.after` 自动清理 Plan 文件。入口的命名/默认导出 `contribute` 严格符合 SDK 单参 `PluginServerContribution`，测试通过 `createPluginContribution({ plans })` 注入存储。没有 batch 聚合、插件回调或自研消息投递，100% 沿用原生 `subscribe_agent`。
+
+`workspace_checkpoint` 使用严格 `z.strictObject` 入参：必填 `action: scope_check/keep/undo/list`，可选 `workspaceId`、`baseRef`、`allowedPaths`、`frozenPaths`、短备注 `note`（最多 500 字符）、`targetRef`。有 workspace 时刷新宿主记录并使用其目录，scope_check/list 无 workspace 可回退当前 cwd；keep 也支持无 workspace 的仓库根目录命名空间，同仓库不同子目录共享检查点。undo 仅允许宿主确认的 worktree；checkout/local_checkout/directory/未知类型一律拒绝。所有 Git 命令通过 SDK `execCommand`，使用 30 秒超时、取消 signal 与非交互 `GIT_TERMINAL_PROMPT=0`、`GIT_ASKPASS=true`；剥离外部 GIT_DIR/WORK_TREE/INDEX_FILE/COMMON_DIR/NAMESPACE/OBJECT_DIRECTORY/ALTERNATE_OBJECT_DIRECTORIES 环境变量，避免干扰目标仓库。非 Git 目录明确报错。
+
+| action | 行为与结构化结果 |
+| --- | --- |
+| `scope_check` | baseRef 默认可解析的 workspace baseBranch，否则 HEAD。汇总 merge-base 到 HEAD 的提交变更、HEAD 到工作区的变更、独立 diff --cached 的暂存变更、非忽略未跟踪文件（暂存新文件后删除/工作区还原 HEAD 也不会漏检）；初始无提交仓库兼容 porcelain status。路径去重为 POSIX 相对路径，改名同时检查两端。返回 `{ ok, action, workspaceId, baseRef, changedFiles, frozenViolations, outsideAllowedViolations }`。任何冻结命中或非空 allowedPaths 未命中为 `ok: false`，这是正常检查结果，不设置 isError；执行异常才 isError。未传规则或空规则仅列出真实变更。 |
+| `keep` | 临时独立 `GIT_INDEX_FILE` 执行 read-tree、add -A、write-tree、commit-tree、update-ref，存全部非忽略文件内容；不修改真实 index、HEAD、分支或共享 stash。在隐藏 commit 末尾记录 Branch: 分支名 trailer，与 note 分离。finally 清理临时索引，清理失败只告警，不掩盖快照结果。返回 `{ action, ref, commitSha, headSha, changedCount, note }`。缺 Git 用户配置时使用默认身份。 |
+| `undo` | 仅允许 refresh 确认 workspaceKind 为 worktree。targetRef 必须是本 scope 现存 kept Ref，省略取最新 kept。任何修改前校验当前分支与 kept Branch trailer 一致（旧 Ref 无 trailer 时跳过分支检查），再通过 merge-base --is-ancestor 确认 kept parent 是 HEAD 祖先；切分支/rebase 导致检查失败时拒绝且不归档、不改工作区。随后先无损归档当前失败文件为 failed Ref，再 reset --hard 到 kept parent、clean -fd、read-tree --reset -u kept tree、reset --mixed 到 parent。保留 .gitignore 忽略项（不使用 -x），恢复后文件改动为未暂存状态。返回 `{ action, restoredRef, restoredHead, archivedFailedRef, diffCommand }`。恢复四步中途失败/被取消时，错误带 archivedFailedRef、可能处于中间状态的说明及重跑 undo 指引。没有 kept 或 parent HEAD 时拒绝且不动工作区。 |
+| `list` | 列出当前 scope 全部 kept/failed Ref，按类型及数字序号排序，含 `ref`、`sha`、`committedAt`、`note` 与 `branch`（旧无 trailer Ref 不含 branch）。 |
+
+范围 glob 零依赖支持 `*`、`**`、`?`、单层 `{a,b}`（例如 `**/*.{ts,tsx}`、`tests/**`），处理前导 `./`/`/`。尾部 `/` 按目录展开：`tests/` 等价于 `tests/**`，匹配 `tests/a.ts` 与 `tests/sub/b.ts`，不匹配 `tests-extra/a.ts`。单条 glob 最多 256 字符，编译正则前折叠连续 `**/**` 为单个 `**`，brace 使用正则 alternatives 避免展开组合爆炸。隐藏 Ref 使用 `refs/paseo/attempts/<safeWorkspaceKey>/kept-0001` 与 `failed-0001`，workspace ID 或 Git 根目录的安全 hash 防跨 workspace 冲突，for-each-ref 计算各类型递增序号。Ref 在共享 Git 仓库内持久保留，工作区归档只清 Plan。检查点保证 Git 所表示的文件内容与模式，不保留暂存/未暂存的原始分层；忽略文件不进入快照，回滚保留它们。

@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import type { PaseoAgentCreateOptions, PaseoAgentListOptions, PaseoApi } from "@getpaseo/client";
 import { createPaseoApi } from "@getpaseo/client";
@@ -8,6 +11,7 @@ import { createProfileDispatchTool } from "../server/dispatch";
 import { DispatchCircuitBreaker, DispatchConcurrencyGuard, type GuardrailAgent } from "../server/guardrails";
 import type { Profile } from "../server/profiles";
 import { dispatchSettingsSchema, type DispatchSettings } from "../server/settings";
+import { createManagePlanTool, PlanStore } from "../server/plan";
 
 const parent: PluginHookAgent = {
   id: "parent", workspaceId: "current-workspace", parentAgentId: null, provider: "codex",
@@ -19,9 +23,9 @@ const reviewer = {
   thinkingOptionId: "max", options: { auto_accept: true }, systemPrompt: "只读", notes: "审查专用",
 };
 
-function harness(agent: PluginHookAgent = parent, now: () => number = Date.now) {
+function harness(agent: PluginHookAgent = parent, now: () => number = Date.now, plans?: PlanStore) {
   let profiles: Profile[] = [reviewer];
-  let settings = dispatchSettingsSchema.parse({});
+  let settings = dispatchSettingsSchema.parse({ requirePlanForMultiWorker: false });
   let getCalls = 0;
   let createError = false;
   let createCalls = 0;
@@ -63,7 +67,7 @@ function harness(agent: PluginHookAgent = parent, now: () => number = Date.now) 
   const context = { agent, paseo, signal: new AbortController().signal } as AgentToolContext;
   const breaker = new DispatchCircuitBreaker(now);
   const concurrencyGuard = new DispatchConcurrencyGuard();
-  const tool = createProfileDispatchTool(async () => settings, breaker, concurrencyGuard);
+  const tool = createProfileDispatchTool(async () => settings, breaker, concurrencyGuard, plans);
   return {
     tool, context, creations, listCalls, refreshCalls, agentRefreshCalls, breaker, concurrencyGuard,
     getCalls: () => getCalls, createCalls: () => createCalls,
@@ -611,14 +615,14 @@ test("同派发者跨工具实例串行检查，在途创建/列表延迟不会�
   const context = { ...h.context, paseo: { ...h.context.paseo, workspaces: { ref: () => ({
     agents: { create: async () => { creates++; started(); await blockedCreate; return { id: "delayed-child" }; } },
   }) } } } as unknown as AgentToolContext;
-  const secondTool = createProfileDispatchTool(async () => dispatchSettingsSchema.parse({ maxActiveWorkers: 1 }), h.breaker, h.concurrencyGuard);
+  const secondTool = createProfileDispatchTool(async () => dispatchSettingsSchema.parse({ maxActiveWorkers: 1, requirePlanForMultiWorker: false }), h.breaker, h.concurrencyGuard);
   const first = h.tool.execute({ ...input, detached: true }, context);
   const second = secondTool.execute({ ...input, detached: true, workspaceId: "another-workspace" }, context);
   await creating;
   assert.equal(h.listCalls.length, 1);
   assert.equal(creates, 1);
-  // 其他父 Agent 无需等待这个队列。
-  assert.equal((await secondTool.execute(input, { ...h.context, agent: { ...parent, id: "other-parent" } })).isError, undefined);
+  // 其他 workspace 的父 Agent 无需等待当前 workspace 的 Plan 锁或父级队列。
+  assert.equal((await secondTool.execute(input, { ...h.context, agent: { ...parent, id: "other-parent", workspaceId: "other-workspace" } })).isError, undefined);
   release();
   assert.equal((await first).isError, undefined);
   const denied = await second;
@@ -740,4 +744,113 @@ test("metadata 审计只记录启用的逃生项，false 和未传开关不写�
   assert.deepEqual((h.creations[1].options.metadata!.profileDispatch as Record<string, unknown>).overrides, { allowMainCheckout: true });
   assert.equal((await h.tool.execute({ ...input, allowMainCheckout: false, allowSameModelFamily: false, resetCircuitBreaker: false }, h.context)).isError, undefined);
   assert.equal("overrides" in (h.creations[2].options.metadata!.profileDispatch as Record<string, unknown>), false);
+});
+
+async function planHarness(t: { after(fn: () => Promise<void>): void }) {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-dispatch-plan-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const plans = new PlanStore(dir); const h = harness(parent, Date.now, plans);
+  const manage = createManagePlanTool(plans);
+  const init = () => manage.execute({ action: "init", title: "交付", tasks: [
+    { id: "I", title: "编码", kind: "impl" }, { id: "R", title: "审查", kind: "review", deps: ["I"] },
+  ] }, h.context);
+  return { ...h, plans, manage, init };
+}
+
+test("已有 Plan 必须提供 ready/failed planTaskId，校验依赖与任务状态，成功后 running 回写和 metadata", async (t) => {
+  const h = await planHarness(t); h.setProfiles([coder, reviewer]); await h.init();
+  assert.match((await h.tool.execute(coderInput, h.context)).text!, /planTaskId.*ready 任务：I/);
+  assert.match((await h.tool.execute({ ...coderInput, planTaskId: "missing" }, h.context)).text!, /不存在任务/);
+  assert.match((await h.tool.execute({ ...input, planTaskId: "R" }, h.context)).text!, /依赖尚未 done：I/);
+  assert.equal(h.createCalls(), 0);
+  const created = await h.tool.execute({ ...coderInput, planTaskId: "I" }, h.context);
+  assert.equal(created.isError, undefined, created.text);
+  assert.equal((created.structuredContent as { planTaskId: string }).planTaskId, "I");
+  const task = (await h.plans.read(parent.workspaceId!))!.tasks[0];
+  assert.equal(task.status, "running"); assert.equal(task.attempt, 1); assert.equal(task.agentId, "child-1"); assert.equal(task.ownerProfile, coder.id);
+  assert.equal((h.creations[0].options.metadata!.profileDispatch as Record<string, unknown>).planTaskId, "I");
+  assert.match((await h.tool.execute({ ...coderInput, planTaskId: "I" }, h.context)).text!, /running/);
+  await h.manage.execute({ action: "update_task", taskId: "I", status: "failed" }, h.context);
+  assert.equal((await h.tool.execute({ ...coderInput, planTaskId: "I" }, h.context)).isError, undefined);
+  assert.equal((await h.plans.read(parent.workspaceId!))!.tasks[0].attempt, 2);
+  await h.manage.execute({ action: "update_task", taskId: "I", status: "done" }, h.context);
+  assert.match((await h.tool.execute({ ...coderInput, planTaskId: "I" }, h.context)).text!, /done/);
+  assert.equal((await h.tool.execute({ ...input, planTaskId: "R" }, h.context)).isError, undefined);
+  await h.manage.execute({ action: "update_task", taskId: "R", status: "pending" }, h.context);
+  assert.match((await h.tool.execute({ ...input, planTaskId: "R" }, h.context)).text!, /pending/);
+});
+
+test("Plan create 失败不改状态，成功后回写失败只告警，skipPlan 放行并审计且不回写", async (t) => {
+  const h = await planHarness(t); await h.init(); h.failCreate();
+  assert.equal((await h.tool.execute({ ...input, planTaskId: "I" }, h.context)).isError, true);
+  assert.equal((await h.plans.read(parent.workspaceId!))!.tasks[0].attempt, 0); h.failCreate(false);
+  t.mock.method(console, "warn", () => {});
+  const original = h.plans.write.bind(h.plans); h.plans.write = async () => { throw new Error("disk unavailable"); };
+  const created = await h.tool.execute({ ...input, planTaskId: "I" }, h.context);
+  assert.equal(created.isError, undefined); assert.match(created.text!, /已创建.*Plan 回写失败.*disk unavailable/);
+  assert.equal(h.creations.length, 1); h.plans.write = original;
+  const conflict = await h.tool.execute({ ...input, skipPlan: true, planTaskId: "R" }, h.context);
+  assert.equal(conflict.isError, true); assert.match(conflict.text!, /不能同时/); assert.equal(h.creations.length, 1);
+  const skipped = await h.tool.execute({ ...input, skipPlan: true }, h.context);
+  assert.equal(skipped.isError, undefined);
+  assert.deepEqual((h.creations[1].options.metadata!.profileDispatch as Record<string, unknown>).overrides, { skipPlan: true });
+  assert.equal((await h.plans.read(parent.workspaceId!))!.tasks[1].status, "pending");
+});
+
+test("requirePlan 默认单兵/纯只读侦察放行，有编码 Worker 后第二角色拦截，skipPlan/host 关闭可逃生", async (t) => {
+  const h = await planHarness(t); h.setSettings({ requirePlanForMultiWorker: true });
+  const scout: Profile = { id: "scout", name: "侦察", provider: "codex", modeId: "plan" };
+  h.setProfiles([coder, scout, advisor, reviewer]);
+  assert.equal((await h.tool.execute(coderInput, h.context)).isError, undefined);
+  h.setAgents([worker("scout", { labels: { "profile-dispatch.profile": "scout" }, status: "idle" }),
+    worker("advisor", { labels: { "profile-dispatch.profile": "advisor-gpt" } })]);
+  const scouts = await Promise.all(Array.from({ length: 3 }, () => h.tool.execute({ ...input, profileId: "scout" }, h.context)));
+  assert.ok(scouts.every((result) => !result.isError));
+  assert.equal((await h.tool.execute({ ...input, profileId: "advisor-gpt" }, h.context)).isError, undefined);
+  h.setAgents([worker("coding", { status: "idle" })]);
+  for (const request of [coderInput, input, { ...input, profileId: "scout" }, { ...input, profileId: "advisor-gpt", allowSameModelFamily: true }]) {
+    assert.match((await h.tool.execute(request, h.context)).text!, /manage_plan.*skipPlan/);
+  }
+  assert.equal((await h.tool.execute({ ...input, skipPlan: true }, h.context)).isError, undefined);
+  assert.deepEqual((h.creations.at(-1)!.options.metadata!.profileDispatch as Record<string, unknown>).overrides, { skipPlan: true });
+  h.setSettings({ requirePlanForMultiWorker: false });
+  assert.equal((await h.tool.execute(input, h.context)).isError, undefined);
+  h.setSettings({ requirePlanForMultiWorker: true });
+  h.setAgents([worker(parent.id), worker("archived", { archivedAt: "now" }), worker("foreign", { workspaceId: "foreign" }),
+    worker("verify", { labels: { "profile-dispatch.profile": "verifier" } }),
+    worker("readonly", { currentModeId: "read-only" }), worker("unlabeled", { labels: {} })]);
+  assert.equal((await h.tool.execute(coderInput, h.context)).isError, undefined);
+  const fallback = { ...h.context, agent: { ...parent, workspaceId: null } };
+  assert.equal((await h.tool.execute(coderInput, fallback)).isError, undefined);
+});
+
+test("同 workspace Plan 派发跨父级串行，防止同一任务重复创建；并发第二可写 Worker 不能绕过任务图", async (t) => {
+  const h = await planHarness(t); h.setProfiles([coder]); await h.init();
+  const results = await Promise.all([h.tool.execute({ ...coderInput, planTaskId: "I" }, h.context),
+    h.tool.execute({ ...coderInput, planTaskId: "I" }, { ...h.context, agent: { ...parent, id: "other-parent" } })]);
+  assert.equal(results.filter((result) => !result.isError).length, 1); assert.equal(h.creations.length, 1);
+  await h.plans.clear(parent.workspaceId!); h.setSettings({ requirePlanForMultiWorker: true });
+  const pair = await Promise.all([h.tool.execute(coderInput, h.context), h.tool.execute(coderInput, h.context)]);
+  assert.equal(pair[0].isError, undefined); assert.match(pair[1].text!, /manage_plan/);
+});
+
+test("等待 workspace Plan 锁期间取消，释放后不创建 Worker", async (t) => {
+  const h = await planHarness(t);
+  let locked!: () => void; let release!: () => void;
+  const started = new Promise<void>((resolve) => { locked = resolve; });
+  const wait = new Promise<void>((resolve) => { release = resolve; });
+  const holder = h.plans.withLock(parent.workspaceId!, async () => { locked(); await wait; });
+  await started;
+  const controller = new AbortController();
+  const pending = h.tool.execute(input, { ...h.context, signal: controller.signal });
+  controller.abort(); release(); await holder;
+  assert.match((await pending).text!, /派发已取消/); assert.equal(h.createCalls(), 0);
+});
+
+test("无 Plan 传 planTaskId 明确拒绝，skipPlan 与 planTaskId 冲突在创建前拦截", async (t) => {
+  const h = await planHarness(t);
+  assert.match((await h.tool.execute({ ...input, planTaskId: "I" }, h.context)).text!, /尚无 Plan.*不能传 planTaskId/);
+  assert.match((await h.tool.execute({ ...input, skipPlan: true, planTaskId: "I" }, h.context)).text!, /不能同时/);
+  assert.match((await h.tool.execute({ ...input, planTaskId: "I" }, { ...h.context, agent: { ...parent, workspaceId: null } })).text!, /尚无 Plan/);
+  assert.equal(h.createCalls(), 0);
 });

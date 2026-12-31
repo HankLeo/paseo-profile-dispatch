@@ -8,13 +8,13 @@ export function isWorker(request: Pick<PluginSessionOpenRequest, "labels" | "met
 export function prepareAgentOpen(
   request: PluginSessionOpenRequest,
   settings: DispatchSettings,
-  tool: AgentToolDefinition,
+  tools: AgentToolDefinition | AgentToolDefinition[],
 ): PluginSessionOpenRequest | undefined {
   if (request.background) return;
   if (isWorker(request)) return;
   return {
     ...request,
-    ...(request.capabilities.tools ? { tools: [...request.tools, tool] } : {}),
+    ...(request.capabilities.tools ? { tools: [...request.tools, ...(Array.isArray(tools) ? tools : [tools])] } : {}),
     ...(settings.disableTopLevelMagentSubagents && request.provider === "magent"
       ? { env: { ...request.env, GROK_SUBAGENTS: "0" } }
       : {}),

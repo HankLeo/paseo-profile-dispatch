@@ -6,6 +6,8 @@ export const dispatchInputSchema = z.strictObject({
   title: z.string().min(1).max(60),
   initialPrompt: z.string().min(1),
   workspaceId: z.string().min(1).optional(),
+  planTaskId: z.string().trim().min(1).optional().describe("目标 Plan 中 ready/failed 且依赖全部 done 的任务 ID。"),
+  skipPlan: z.boolean().optional().describe("显式跳过 Plan 关联与多 Worker 任务图检查，记录审计留痕。"),
   detached: z.boolean().optional().describe(
     "默认 false（绑定父级为子 Agent）；设 true 创建独立 Agent，无父级绑定与归档级联。",
   ),

@@ -1,8 +1,12 @@
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import type { AgentToolContext, PluginHookPayload, PluginHookResult, PluginServerContext, PluginSessionOpenRequest } from "@getpaseo/plugin/server";
-import contribute from "../index.server";
+import contribute, { createPluginContribution, contribute as namedContribute } from "../index.server";
 import { dispatchSettingsSchema } from "../server/settings";
+import { createManagePlanTool, PlanStore } from "../server/plan";
 
 test("入口注册 host 设置与 agent.open.before 钩子，Worker 不读取设置，清理移除钩子", async () => {
   let reads = 0;
@@ -22,7 +26,7 @@ test("入口注册 host 设置与 agent.open.before 钩子，Worker 不读取设
     },
   } as unknown as PluginServerContext;
   const cleanup = contribute(server);
-  assert.deepEqual([...hooks.keys()], ["agent.open.before"]);
+  assert.deepEqual([...hooks.keys()], ["agent.open.before", "workspace.archive.before", "workspace.archive.after"]);
   assert.equal((registration as { scope: string }).scope, "host");
   const request: PluginSessionOpenRequest = {
     agentId: "root", workspaceId: "workspace", provider: "magent", cwd: "/project", reason: "create",
@@ -38,6 +42,7 @@ test("入口注册 host 设置与 agent.open.before 钩子，Worker 不读取设
   const opened = await open({ request });
   assert.equal(opened?.env.GROK_SUBAGENTS, "0");
   assert.equal(opened?.tools[0].name, "create_agent_from_profile");
+  assert.deepEqual(opened?.tools.map((tool) => tool.name), ["create_agent_from_profile", "manage_plan", "workspace_checkpoint"]);
   assert.equal(reads, 1);
   assert.equal(request.env.GROK_SUBAGENTS, "1");
   cleanup();
@@ -81,7 +86,7 @@ test("入口注入的派发工具读取实时 host 护栏设置，未缓存打�
       reads++;
       return { status: "ready", revision: String(reads), values: dispatchSettingsSchema.parse({ blockedModelPrefixes, maxActiveWorkers: 0 }) };
     } }),
-    addHook: (_name: string, handler: typeof open) => { open = handler; return () => {}; },
+    addHook: (name: string, handler: typeof open) => { if (name === "agent.open.before") open = handler; return () => {}; },
   } as unknown as PluginServerContext;
   const cleanup = contribute(server);
   const request: PluginSessionOpenRequest = {
@@ -109,4 +114,56 @@ test("入口注入的派发工具读取实时 host 护栏设置，未缓存打�
   assert.equal(reads, 3);
   assert.equal(creates, 1);
   cleanup();
+});
+
+test("workspace 归档预检未完成/阻断反馈告警，完成闭环放行，归档后幂等清理 Plan", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-plugin-plan-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const plans = new PlanStore(dir); const manage = createManagePlanTool(plans);
+  const hooks = new Map<string, (payload: unknown) => Promise<unknown>>();
+  const server = { registerSettings: () => ({ read: async () => ({ status: "ready", values: dispatchSettingsSchema.parse({}) }) }),
+    addHook: (name: string, handler: (payload: unknown) => Promise<unknown>) => { hooks.set(name, handler); return () => { hooks.delete(name); }; },
+  } as unknown as PluginServerContext;
+  const cleanup = createPluginContribution({ plans })(server); t.after(cleanup);
+  const before = async () => await hooks.get("workspace.archive.before")!({ workspace: { id: "workspace" } }) as { warnings: { code: string; message: string }[] };
+  const after = () => hooks.get("workspace.archive.after")!({ workspace: { id: "workspace" } });
+  assert.deepEqual(await before(), { warnings: [] });
+  const context = { agent: { workspaceId: "workspace" }, paseo: { workspaces: { ref: () => ({ refresh: async () => ({ id: "workspace" }) }) } } } as unknown as AgentToolContext;
+  await manage.execute({ action: "init", title: "交付", tasks: [
+    { id: "I", title: "实现", kind: "impl" }, { id: "R", title: "审查", kind: "review", deps: ["I"] },
+  ] }, context);
+  assert.equal((await before()).warnings[0].code, "plan-incomplete");
+  assert.match((await before()).warnings[0].message, /I, R/);
+  await manage.execute({ action: "update_task", taskId: "I", status: "done" }, context);
+  await manage.execute({ action: "add_feedback", fromTaskId: "R", targetTaskId: "I", severity: "major", detail: "返工" }, context);
+  assert.match((await before()).warnings[0].message, /FB-1/);
+  // 独立验证 open 反馈告警（即使任务状态被外部改成全部 done）。
+  await plans.withLock("workspace", async () => { const plan = (await plans.read("workspace"))!;
+    for (const task of plan.tasks) task.status = "done"; await plans.write(plan); });
+  assert.equal((await before()).warnings.length, 1);
+  await manage.execute({ action: "resolve_feedback", feedbackId: "FB-1", status: "verified" }, context);
+  assert.deepEqual(await before(), { warnings: [] });
+  await after(); assert.equal(await plans.read("workspace"), null); await after();
+  assert.deepEqual(await before(), { warnings: [] });
+});
+
+test("contribution 单参 SDK 签名，归档 Plan 读取异常/损坏返回 plan-unreadable 警告", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-plugin-unreadable-"));
+  t.after(() => rm(dir, { recursive: true, force: true }));
+  const plans = new PlanStore(dir);
+  assert.equal(namedContribute, contribute); assert.equal(contribute.length, 1);
+  const contribution = createPluginContribution({ plans }); assert.equal(contribution.length, 1);
+  const hooks = new Map<string, (payload: unknown) => Promise<unknown>>();
+  const server = { registerSettings: () => ({}),
+    addHook: (name: string, handler: (payload: unknown) => Promise<unknown>) => { hooks.set(name, handler); return () => { hooks.delete(name); }; },
+  } as unknown as PluginServerContext;
+  const cleanup = contribution(server); t.after(cleanup);
+  const before = async () => await hooks.get("workspace.archive.before")!({ workspace: { id: "workspace" } }) as { warnings: { code: string; message: string }[] };
+  for (const content of ["invalid json", JSON.stringify({ version: 99 })]) {
+    await writeFile(plans.path("workspace"), content);
+    const result = await before(); assert.equal(result.warnings[0].code, "plan-unreadable");
+    assert.match(result.warnings[0].message, /无法读取.*workspace.*无法确认.*检查 Plan/s);
+  }
+  t.mock.method(plans, "read", async () => { throw new Error("permission denied"); });
+  assert.match((await before()).warnings[0].message, /permission denied/);
 });
