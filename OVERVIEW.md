@@ -1,8 +1,8 @@
-`paseo-profile-dispatch` 是仅在 daemon 运行的 Paseo 插件，为支持插件工具的顶层 Agent 提供 `create_agent_from_profile`（按 Profile 派发）、`manage_plan`（轻量任务图与审查反馈）、`workspace_checkpoint`（宿主 ScopeCheck 与隐藏 Git Ref 检查点）和 `manage_lessons`（个人本地 ADE 经验）。仅使用 Node 内置模块和已有 SDK / `zod`，没有新增 npm 依赖。
+`paseo-profile-dispatch` 是仅在 daemon 运行的 Paseo 插件，为支持插件工具的顶层 Agent 提供 `create_agent_from_profile`（按 Profile 派发）、`manage_plan`（轻量任务图与审查反馈）、`workspace_checkpoint`（宿主 ScopeCheck 与隐藏 Git Ref 检查点）、`manage_lessons`（个人本地 ADE 经验）和 `profile_usage_stats`（Profile 使用统计与减法报表）。仅使用 Node 内置模块和已有 SDK / `zod`，没有新增 npm 依赖。
 
 每次派发通过 SDK 读取最新 daemon 配置中的 `agentProfiles` 与 provider 定义，保留 Profile 的模型、模式、思考选项、系统提示和 provider options。对直接或间接继承 ACP 的 provider（包括 `magent`、`dsh`），插件会将非空系统提示前置到本次初始任务中，同时保留配置字段；对原生支持系统提示的 provider（如 `codex`、`opencode`、`claude`）保持原始任务文本不变。
 
-插件要求 Paseo 0.22.4 或更新版本，目标 provider 需要已配置且可用。工具仅操作当前宿主机，可指定已有 workspace，省略时使用父 Agent 的 workspace；派发没有 workspace 时使用父 Agent 的工作目录。经插件派发的 Worker（包括 detached Worker）以及 background 会话完全不注入这四个工具，且插件不修改 Worker 的原生子代理环境。
+插件要求 Paseo 0.22.4 或更新版本，目标 provider 需要已配置且可用。工具仅操作当前宿主机，可指定已有 workspace，省略时使用父 Agent 的 workspace；派发没有 workspace 时使用父 Agent 的工作目录。经插件派发的 Worker（包括 detached Worker）以及 background 会话完全不注入这五个工具，且插件不修改 Worker 的原生子代理环境。
 
 host 设置文档 `dispatch` 使用带默认值的对象 schema，兼容旧配置中的额外字段；三台 Paseo host（本机 Mac、线上 8C16G 沙箱、Hank's MacBook Pro）各自读取本机设置和 Profile，无需修改已有 Profile 的模型、权限或 provider options。
 
@@ -46,6 +46,14 @@ Agent 创建前执行五项硬护栏。设置与 Profile/额度解析后先检�
 `create_agent_from_profile` 仅负责按 Profile 创建 Agent（默认绑定父级 `parent`，`detached: true` 时创建独立 Agent），不注册插件自研回调，返回结果中 `subscribed` 为 `false`。创建完成后如需接收完成、异常、权限请求或关闭通知，由父 Agent 调用 Paseo 原生 `subscribe_agent` 建立持久化订阅，其余生命周期、通知投递与结果读取均沿用 Paseo 原生逻辑。
 
 创建期自动降级仅处理具名主 Profile 已在冷却期（未 reset）或实际 `agents.create` 抛错且 signal 未 aborted；参数、额度、并发、隔离、Plan 和跨家族前置错误均不触发。备选必须在本次刷新配置中存在、不同于主 Profile 且同为只读或同为可写，并未熔断；重新检查主 checkout 隔离及跨家族审查（保留原角色的审查要求）。仅尝试一次，不沿备选映射继续接力。成功使用备选全部配置与匹配经验，标签及 Plan `ownerProfile` 写实际 ID；返回和 `metadata.profileDispatch` 含 `fallbackUsed: true`、`requestedProfileId`、`fallbackReason`。校验失败保留原始报错并说明未降级原因，双创建失败分别记录熔断并返回两次错误。
+
+`profile_usage_stats` 默认 `action: report`、`staleDays: 30`（整数 1–365）、`backfill: false`，严格拒绝未知入参。读取当前 `agentProfiles` 左连接本地聚合计数，按成功派发数、最近使用时间降序输出 `configuredProfiles`；状态按顺序判定：请求与派发均为零是 `never_used`，没有主动请求且成功派发全部为降级是 `fallback_only`，其余最近使用距今 ≥ staleDays（含仅失败记录）是 `stale`，否则 `active`。兜底备胎优先于闲置分类，避免误删。返回四档数量、`unusedCandidateIds`/`staleCandidateIds`、非 custom 的历史已删 `removedProfiles`、按次数排序的 `customProviders`，以及生成/回填时间；中文摘要提示主力、备胎、减法候选与 custom 高频选择，仅供决策，不修改配置。`action: reset` 必须显式 `confirmReset: true` 且不能 `backfill: true`，清零计数、去重 ID 和回填时间。
+
+统计仅记录 `create_agent_from_profile` 的 Worker，不做 UI 手动会话弱匹配，无新回调。每次进入实际创建/降级的请求只累计一次主 Profile 的 `requestedCount`；成功累计实际 Profile 的 `dispatchedCount`，备选成功另加 `fallbackUsedCount`。实际主/备创建抛错分别加 `failureCount`，熔断直接降级不会重复记录主失败；前置校验/护栏拒绝和 aborted 不计数。记录请求、成功或失败的首次/最近时间及最近五个去重项目（每项最多 120 字符），复用已刷新的 workspace `projectId`/目录，否则用目标 workspace ID 或 cwd，不新增统计 RPC。custom 成功按完整 customProvider 累计次数并在派发 metadata 保留 provider/model。所有实时统计读写异常仅 console.warn，不改变派发结果。
+
+`backfill: true` 按每页 200 扫描历史 Agent（含 archived 与 background），只接受 `profile-dispatch.profile` 标签或 `metadata.profileDispatch`；metadata 优先恢复实际/请求 Profile、fallbackUsed、createdAt（回退 Agent 时间）、custom provider/model，项目使用 workspaceId 或 cwd，按时间升序聚合。成功 Agent ID 与实时派发共享去重，重复回填严格幂等；不推断历史创建失败。游标防环/缺失、50 页上限和去重容量满均返回 `backfillResult.truncated: true`，同时给出 scannedAgents/addedAgents。
+
+version 1 聚合 JSON 位于 `$PASEO_HOME/plugin-data/paseo-profile-dispatch/profile-usage.json`，复用 Plan 的 home 展开、目录 `0700`、文件 `0600`、`wx` 临时文件加 rename 原子落盘及全路径跨 store 进程内锁；不保存无限流水。`recordedAgentIds` 上限 5000，实时派发保留最新；回填容量满时不新增、不驱逐已有 ID，避免反复回填导致重复计数。超过实时 ID 保留窗口的更早历史无法与实时计数严格核对，容量满时应把截断报表作为有限窗口参考，或显式 reset 后重新回填。
 
 `manage_lessons` 仅存个人本地 ADE 对仓库或当前 host 的协作偏好与环境避坑，由顶层主 Agent 维护，不进入团队仓库、不修改 `CLAUDE.md`。严格入参支持 `add/list/update/remove/compact`：写操作指定 `scope: project/host`，`list` 默认 `all` 并支持 `profileId` 与 `includeExpired`（默认 false）。项目键优先 `projectKey`，否则刷新 `workspaceId`（默认当前 workspace）取 `projectId`、`workspaceDirectory`，最后用 cwd；文件键使用安全前缀与 SHA-256 短哈希，host 键固定为 `host`。数据在 `$PASEO_HOME/plugin-data/paseo-profile-dispatch/lessons/<scope-key>.json`，复用 Plan 的 home 展开，目录 `0700`、文件 `0600`，临时文件加 rename 原子落盘与跨 store 的 scope 进程内锁。
 

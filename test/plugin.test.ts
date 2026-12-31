@@ -8,6 +8,7 @@ import contribute, { createPluginContribution, contribute as namedContribute } f
 import { dispatchSettingsSchema } from "../server/settings";
 import { createManagePlanTool, PlanStore } from "../server/plan";
 import { LessonStore } from "../server/lessons";
+import { ProfileUsageStore } from "../server/usage";
 
 test("入口注册 host 设置与 agent.open.before 钩子，Worker 不读取设置，清理移除钩子", async () => {
   let reads = 0;
@@ -43,7 +44,7 @@ test("入口注册 host 设置与 agent.open.before 钩子，Worker 不读取设
   const opened = await open({ request });
   assert.equal(opened?.env.GROK_SUBAGENTS, "0");
   assert.equal(opened?.tools[0].name, "create_agent_from_profile");
-  assert.deepEqual(opened?.tools.map((tool) => tool.name), ["create_agent_from_profile", "manage_plan", "workspace_checkpoint", "manage_lessons"]);
+  assert.deepEqual(opened?.tools.map((tool) => tool.name), ["create_agent_from_profile", "manage_plan", "workspace_checkpoint", "manage_lessons", "profile_usage_stats"]);
   assert.equal(reads, 1);
   assert.equal(request.env.GROK_SUBAGENTS, "1");
   cleanup();
@@ -78,7 +79,8 @@ test("入口在设置 IPC 挂起两秒后继续打开顶层 Agent，默认保留
   cleanup();
 });
 
-test("入口注入的派发工具读取实时 host 护栏设置，未缓存打开时的值", async () => {
+test("入口注入的派发工具读取实时 host 护栏设置，未缓存打开时的值", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-plugin-settings-")); t.after(() => rm(dir, { recursive: true, force: true }));
   let reads = 0;
   let blockedModelPrefixes: string[] = [];
   let open!: (payload: PluginHookPayload<"agent.open.before">) => Promise<PluginHookResult<"agent.open.before">>;
@@ -89,7 +91,7 @@ test("入口注入的派发工具读取实时 host 护栏设置，未缓存打�
     } }),
     addHook: (name: string, handler: typeof open) => { if (name === "agent.open.before") open = handler; return () => {}; },
   } as unknown as PluginServerContext;
-  const cleanup = contribute(server);
+  const cleanup = createPluginContribution({ usage: new ProfileUsageStore(join(dir, "profile-usage.json")) })(server);
   const request: PluginSessionOpenRequest = {
     agentId: "root", workspaceId: "workspace", provider: "magent", cwd: "/project", reason: "create",
     purpose: "interactive", title: "root", background: false, labels: {}, metadata: {},
@@ -171,15 +173,16 @@ test("contribution 单参 SDK 签名，归档 Plan 读取异常/损坏返回 pla
   assert.match((await before()).warnings[0].message, /permission denied/);
 });
 
-test("入口四工具共享 lessons 存储，默认派发注入经验，保留已有工具且尊重 tools capability", async (t) => {
+test("入口五工具共享 lessons/usage 存储，默认派发注入经验，保留已有工具且尊重 tools capability", async (t) => {
   const dir = await mkdtemp(join(tmpdir(), "paseo-plugin-lessons-")); t.after(() => rm(dir, { recursive: true, force: true }));
   const lessons = new LessonStore(join(dir, "lessons")); const plans = new PlanStore(join(dir, "plans"));
+  const usage = new ProfileUsageStore(join(dir, "profile-usage.json"));
   let open!: (payload: PluginHookPayload<"agent.open.before">) => Promise<PluginHookResult<"agent.open.before">>;
   const server = {
     registerSettings: () => ({ read: async () => ({ status: "ready", values: dispatchSettingsSchema.parse({ maxActiveWorkers: 0 }) }) }),
     addHook(name: string, handler: typeof open) { if (name === "agent.open.before") open = handler; return () => {}; },
   } as unknown as PluginServerContext;
-  const cleanup = createPluginContribution({ plans, lessons })(server); t.after(cleanup);
+  const cleanup = createPluginContribution({ plans, lessons, usage })(server); t.after(cleanup);
   const request: PluginSessionOpenRequest = {
     agentId: "root", workspaceId: "workspace", provider: "codex", cwd: "/project", reason: "create",
     purpose: "interactive", title: "root", background: false, labels: {}, metadata: {},
@@ -187,10 +190,10 @@ test("入口四工具共享 lessons 存储，默认派发注入经验，保留�
     tools: [], env: {}, mcpServers: {},
   };
   const opened = (await open({ request }))!;
-  assert.equal(opened.tools.length, 4);
+  assert.equal(opened.tools.length, 5);
   const existing = opened.tools[0];
   const preserved = (await open({ request: { ...request, tools: [existing] } }))!;
-  assert.equal(preserved.tools.length, 5); assert.equal(preserved.tools[0], existing);
+  assert.equal(preserved.tools.length, 6); assert.equal(preserved.tools[0], existing);
   const noTools = (await open({ request: { ...request, tools: [existing], capabilities: { ...request.capabilities, tools: false } } }))!;
   assert.deepEqual(noTools.tools, [existing]);
   let systemPrompt: string | undefined;
@@ -205,4 +208,8 @@ test("入口四工具共享 lessons 存储，默认派发注入经验，保留�
   const result = await opened.tools[0].execute({ profileId: "scout", title: "Scout", initialPrompt: "inspect" }, context);
   assert.equal(result.isError, undefined); assert.equal((result.structuredContent as Record<string, unknown>).lessonsInjectedCount, 1);
   assert.ok(systemPrompt!.includes("- [project] use npm ci"));
+  const report = await opened.tools[4].execute({}, context);
+  assert.equal(report.isError, undefined);
+  assert.equal((report.structuredContent as { configuredProfiles: { dispatchedCount: number }[] }).configuredProfiles[0].dispatchedCount, 1);
+  assert.equal((await usage.read()).recordedAgentIds[0], "child");
 });

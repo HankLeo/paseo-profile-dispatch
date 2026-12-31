@@ -13,6 +13,7 @@ import type { Profile } from "../server/profiles";
 import { dispatchSettingsSchema, type DispatchSettings } from "../server/settings";
 import { createManagePlanTool, PlanStore } from "../server/plan";
 import { createManageLessonsTool, LessonStore } from "../server/lessons";
+import { ProfileUsageStore } from "../server/usage";
 
 const parent: PluginHookAgent = {
   id: "parent", workspaceId: "current-workspace", parentAgentId: null, provider: "codex",
@@ -24,7 +25,7 @@ const reviewer = {
   thinkingOptionId: "max", options: { auto_accept: true }, systemPrompt: "只读", notes: "审查专用",
 };
 
-function harness(agent: PluginHookAgent = parent, now: () => number = Date.now, plans?: PlanStore, lessons?: LessonStore) {
+function harness(agent: PluginHookAgent = parent, now: () => number = Date.now, plans?: PlanStore, lessons?: LessonStore, usage?: ProfileUsageStore) {
   let profiles: Profile[] = [reviewer];
   let settings = dispatchSettingsSchema.parse({ requirePlanForMultiWorker: false, enableAutoFallback: false, injectLessons: false });
   let getCalls = 0;
@@ -34,7 +35,7 @@ function harness(agent: PluginHookAgent = parent, now: () => number = Date.now, 
   let hasMore = false;
   let providers: Record<string, { extends: string }> = {};
   let agents: GuardrailAgent[] = [];
-  let workspace: { projectKind: "git" | "directory" | "non_git" | null; workspaceKind: "checkout" | "local_checkout" | "worktree" | "directory" } | null = {
+  let workspace: { projectKind: "git" | "directory" | "non_git" | null; workspaceKind: "checkout" | "local_checkout" | "worktree" | "directory"; projectId?: string; workspaceDirectory?: string } | null = {
     projectKind: "git", workspaceKind: "worktree",
   };
   const listCalls: PaseoAgentListOptions[] = [];
@@ -74,9 +75,11 @@ function harness(agent: PluginHookAgent = parent, now: () => number = Date.now, 
   const context = { agent, paseo, signal: new AbortController().signal } as AgentToolContext;
   const breaker = new DispatchCircuitBreaker(now);
   const concurrencyGuard = new DispatchConcurrencyGuard();
-  const tool = createProfileDispatchTool(async () => settings, breaker, concurrencyGuard, plans, lessons);
+  // 原有测试不写入真实 host 的统计；统计集成用临时 store 显式注入。
+  const usageStore = usage ?? Object.assign(new ProfileUsageStore("/tmp/paseo-profile-dispatch-noop-usage.json"), { record: async () => {} });
+  const tool = createProfileDispatchTool(async () => settings, breaker, concurrencyGuard, plans, lessons, usageStore);
   return {
-    tool, context, creations, attempts, metadataPatches, listCalls, refreshCalls, agentRefreshCalls, breaker, concurrencyGuard,
+    tool, context, creations, attempts, metadataPatches, listCalls, refreshCalls, agentRefreshCalls, breaker, concurrencyGuard, usageStore,
     getCalls: () => getCalls, createCalls: () => createCalls,
     setProfiles: (value: typeof profiles) => { profiles = value; },
     setSettings: (value: Partial<DispatchSettings>) => { settings = dispatchSettingsSchema.parse({ ...settings, ...value }); },
@@ -534,8 +537,8 @@ test("不同工具实例共享注入的熔断，同 scope 不受父 Agent ID 或
   h.setProfiles([coder, fastCoder]);
   h.failCreate();
   const readSettings = async () => dispatchSettingsSchema.parse({ circuitBreakerThreshold: 1, enableAutoFallback: false, injectLessons: false });
-  const first = createProfileDispatchTool(readSettings, h.breaker, h.concurrencyGuard);
-  const second = createProfileDispatchTool(readSettings, h.breaker, h.concurrencyGuard);
+  const first = createProfileDispatchTool(readSettings, h.breaker, h.concurrencyGuard, undefined, undefined, h.usageStore);
+  const second = createProfileDispatchTool(readSettings, h.breaker, h.concurrencyGuard, undefined, undefined, h.usageStore);
   assert.match((await first.execute(coderInput, h.context)).text!, /失败 1 次/);
   const blocked = await second.execute({ ...coderInput, detached: true }, {
     ...h.context, agent: { ...h.context.agent, id: "another-parent" },
@@ -623,7 +626,7 @@ test("同派发者跨工具实例串行检查，在途创建/列表延迟不会�
   const context = { ...h.context, paseo: { ...h.context.paseo, workspaces: { ref: () => ({
     agents: { create: async () => { creates++; started(); await blockedCreate; return { id: "delayed-child" }; } },
   }) } } } as unknown as AgentToolContext;
-  const secondTool = createProfileDispatchTool(async () => dispatchSettingsSchema.parse({ maxActiveWorkers: 1, requirePlanForMultiWorker: false }), h.breaker, h.concurrencyGuard);
+  const secondTool = createProfileDispatchTool(async () => dispatchSettingsSchema.parse({ maxActiveWorkers: 1, requirePlanForMultiWorker: false }), h.breaker, h.concurrencyGuard, undefined, undefined, h.usageStore);
   const first = h.tool.execute({ ...input, detached: true }, context);
   const second = secondTool.execute({ ...input, detached: true, workspaceId: "another-workspace" }, context);
   await creating;
@@ -1052,4 +1055,112 @@ test("成功 Plan 回写时摘要 API 失败仍返回创建结果，不支持 se
     assert.equal(result.isError, undefined); assert.equal((await h.plans.read(parent.workspaceId!))!.tasks[0].status, "running");
   }
   assert.equal(warnings.length, 2);
+});
+
+async function usageHarness(t: { after(fn: () => Promise<void>): void }) {
+  const directory = await mkdtemp(join(tmpdir(), "paseo-dispatch-usage-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const usage = new ProfileUsageStore(join(directory, "profile-usage.json"), () => Date.parse("2026-12-01T00:00:00Z"));
+  const h = harness(parent, usage.now, undefined, undefined, usage);
+  return { ...h, usage };
+}
+
+test("实时使用统计：主 Profile 成功、自定义 provider/model、复用 workspace 与 cwd，不增加 RPC", async (t) => {
+  const h = await usageHarness(t);
+  assert.equal((await h.tool.execute(input, h.context)).isError, undefined);
+  let data = await h.usage.read();
+  assert.deepEqual(data.profiles.reviewer, { requestedCount: 1, dispatchedCount: 1, fallbackUsedCount: 0, failureCount: 0,
+    firstUsedAt: "2026-12-01T00:00:00.000Z", lastUsedAt: "2026-12-01T00:00:00.000Z", recentProjects: [parent.workspaceId] });
+  assert.equal(h.refreshCalls.length, 0); assert.equal(h.getCalls(), 1); assert.equal(h.listCalls.length, 1);
+  h.setProfiles([coder]);
+  h.setWorkspace({ projectKind: "git", workspaceKind: "worktree", projectId: "project-id", workspaceDirectory: "/worktree" });
+  assert.equal((await h.tool.execute(coderInput, h.context)).isError, undefined);
+  assert.deepEqual((await h.usage.read()).profiles[coder.id].recentProjects, ["project-id"]);
+  assert.equal(h.refreshCalls.length, 1);
+  const fallback = { ...h.context, agent: { ...parent, workspaceId: null } };
+  assert.equal((await h.tool.execute({ ...input, profileId: "custom", customProvider: "codex/gpt-5.1", customReason: "task" }, fallback)).isError, undefined);
+  data = await h.usage.read();
+  assert.equal(data.profiles.custom.requestedCount, 1); assert.equal(data.profiles.custom.dispatchedCount, 1);
+  assert.deepEqual(data.profiles.custom.recentProjects, [parent.cwd]);
+  assert.deepEqual(data.customProviders, { "codex/gpt-5.1": { count: 1, lastUsedAt: "2026-12-01T00:00:00.000Z" } });
+  assert.deepEqual(data.recordedAgentIds, ["child-1", "child-2", "child-3"]);
+  const audit = h.creations.at(-1)!.options.metadata!.profileDispatch as Record<string, unknown>;
+  assert.equal(audit.customProvider, "codex/gpt-5.1"); assert.equal(audit.provider, "codex"); assert.equal(audit.model, "gpt-5.1");
+});
+
+test("实时使用统计：实际主失败降级与熔断直接降级，每个主请求只计一次", async (t) => {
+  const h = await usageHarness(t); h.setProfiles([coder, fastCoder]);
+  h.setSettings({ enableAutoFallback: true, circuitBreakerThreshold: 1 });
+  h.onCreate((options) => { if (options.labels?.["profile-dispatch.profile"] === coder.id) throw new Error("primary failed"); });
+  assert.equal((await h.tool.execute(coderInput, h.context)).isError, undefined);
+  assert.equal((await h.tool.execute(coderInput, h.context)).isError, undefined);
+  const data = await h.usage.read();
+  assert.equal(data.profiles[coder.id].requestedCount, 2); assert.equal(data.profiles[coder.id].failureCount, 1);
+  assert.equal(data.profiles[coder.id].dispatchedCount, 0);
+  assert.equal(data.profiles[fastCoder.id].dispatchedCount, 2); assert.equal(data.profiles[fastCoder.id].fallbackUsedCount, 2);
+  assert.equal(data.profiles[fastCoder.id].requestedCount, 0); assert.equal(data.profiles[fastCoder.id].failureCount, 0);
+  assert.equal(h.createCalls(), 3); assert.deepEqual(data.recordedAgentIds, ["child-1", "child-2"]);
+});
+
+test("实时使用统计：主备双失败分别计 failure，前置熔断拒绝不重复计数", async (t) => {
+  const h = await usageHarness(t); h.setProfiles([coder, fastCoder]); h.failCreate();
+  h.setSettings({ enableAutoFallback: true, circuitBreakerThreshold: 1 });
+  assert.equal((await h.tool.execute(coderInput, h.context)).isError, true);
+  const data = await h.usage.read();
+  assert.equal(data.profiles[coder.id].requestedCount, 1); assert.equal(data.profiles[coder.id].failureCount, 1);
+  assert.equal(data.profiles[fastCoder.id].requestedCount, 0); assert.equal(data.profiles[fastCoder.id].failureCount, 1);
+  assert.equal(data.profiles[fastCoder.id].dispatchedCount, 0); assert.deepEqual(data.recordedAgentIds, []);
+  assert.equal((await h.tool.execute(coderInput, h.context)).isError, true);
+  assert.deepEqual(await h.usage.read(), data);
+});
+
+test("实时使用统计：关闭降级的创建失败与主失败后备选护栏拒绝仍记录真实主失败", async (t) => {
+  const h = await usageHarness(t); h.setProfiles([coder, fastCoder]); h.failCreate();
+  assert.equal((await h.tool.execute(coderInput, h.context)).isError, true);
+  assert.equal((await h.usage.read()).profiles[coder.id].failureCount, 1);
+  h.setSettings({ enableAutoFallback: true });
+  h.onCreate(() => { h.setWorkspace({ projectKind: "git", workspaceKind: "checkout" }); throw new Error("primary failed"); });
+  assert.match((await h.tool.execute(coderInput, h.context)).text!, /主 checkout/);
+  const data = await h.usage.read();
+  assert.equal(data.profiles[coder.id].requestedCount, 2); assert.equal(data.profiles[coder.id].failureCount, 2);
+  assert.equal(data.profiles[fastCoder.id], undefined);
+});
+
+test("实时使用统计：schema、未知 Profile、额度、并发、隔离、跨家族、Plan 及 aborted 均不计", async (t) => {
+  const h = await usageHarness(t); h.setProfiles([coder, advisor]);
+  for (const request of [{ ...coderInput, unknown: true }, { ...coderInput, profileId: "missing" },
+    { ...coderInput, profileId: "custom", customProvider: "codex/quota-proxy/gpt", customReason: "task" },
+    { ...coderInput, skipPlan: true, planTaskId: "I" }, { ...coderInput, planTaskId: "I" }]) {
+    assert.equal((await h.tool.execute(request, h.context)).isError, true);
+  }
+  h.setAgents([worker("a"), worker("b"), worker("c"), worker("d")]);
+  assert.match((await h.tool.execute(coderInput, h.context)).text!, /上限/); h.setAgents([]);
+  h.setWorkspace({ projectKind: "git", workspaceKind: "checkout" });
+  assert.match((await h.tool.execute(coderInput, h.context)).text!, /主 checkout/);
+  h.setWorkspace({ projectKind: "git", workspaceKind: "worktree" }); h.setAgents([worker("same")]);
+  assert.match((await h.tool.execute({ ...input, profileId: advisor.id }, h.context)).text!, /gpt 模型家族/); h.setAgents([]);
+  const controller = new AbortController(); controller.abort();
+  assert.equal((await h.tool.execute(coderInput, { ...h.context, signal: controller.signal })).isError, true);
+  const during = new AbortController();
+  h.onCreate(() => { during.abort(); throw new Error("cancelled"); });
+  assert.equal((await h.tool.execute(coderInput, { ...h.context, signal: during.signal })).isError, true);
+  assert.deepEqual((await h.usage.read()).profiles, {});
+  const plan = await planHarness(t);
+  const tool = createProfileDispatchTool(undefined, undefined, undefined, plan.plans, undefined, h.usage);
+  await plan.init();
+  for (const request of [coderInput, { ...coderInput, planTaskId: "R" }]) assert.equal((await tool.execute(request, plan.context)).isError, true);
+  assert.deepEqual((await h.usage.read()).profiles, {});
+});
+
+test("使用统计落盘失败仅告警，主成功/备成功/创建失败保持原派发结果", async (t) => {
+  const h = await usageHarness(t);
+  const warnings: unknown[] = []; t.mock.method(console, "warn", (...args: unknown[]) => { warnings.push(args); });
+  t.mock.method(h.usage, "write", async () => { throw new Error("usage disk unavailable"); });
+  assert.equal((await h.tool.execute(input, h.context)).isError, undefined);
+  h.setProfiles([coder, fastCoder]); h.setSettings({ enableAutoFallback: true });
+  h.onCreate((options) => { if (options.labels?.["profile-dispatch.profile"] === coder.id) throw new Error("primary failed"); });
+  assert.equal((await h.tool.execute(coderInput, h.context)).isError, undefined);
+  h.failCreate(); h.onCreate(undefined);
+  assert.match((await h.tool.execute(coderInput, h.context)).text!, /备选 Profile.*创建失败/);
+  assert.equal(warnings.length, 3); assert.equal(h.creations.length, 2);
 });

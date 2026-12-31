@@ -5,15 +5,17 @@ import { createManagePlanTool, openBlockingFeedback, PlanStore } from "./server/
 import { isWorker, prepareAgentOpen } from "./server/opening";
 import { dispatchSettings, readDispatchSettings, readOpenSettings } from "./server/settings";
 import { createManageLessonsTool, LessonStore } from "./server/lessons";
+import { createProfileUsageStatsTool, ProfileUsageStore } from "./server/usage";
 
-export function createPluginContribution(options?: { plans?: PlanStore; lessons?: LessonStore }): PluginServerContribution {
+export function createPluginContribution(options?: { plans?: PlanStore; lessons?: LessonStore; usage?: ProfileUsageStore }): PluginServerContribution {
   return (server) => {
     const plans = options?.plans ?? new PlanStore();
     const lessons = options?.lessons ?? new LessonStore();
+    const usage = options?.usage ?? new ProfileUsageStore();
     const settings = server.registerSettings(dispatchSettings);
     const readSettings = () => readDispatchSettings(settings);
-    const tools = [createProfileDispatchTool(readSettings, undefined, undefined, plans, lessons),
-      createManagePlanTool(plans), createWorkspaceCheckpointTool(), createManageLessonsTool(lessons)];
+    const tools = [createProfileDispatchTool(readSettings, undefined, undefined, plans, lessons, usage),
+      createManagePlanTool(plans), createWorkspaceCheckpointTool(), createManageLessonsTool(lessons), createProfileUsageStatsTool(usage)];
     const stopOpen = server.addHook("agent.open.before", async ({ request }) => {
       if (request.background) return;
       if (isWorker(request)) return;

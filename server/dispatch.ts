@@ -9,6 +9,7 @@ import {
 import { dispatchSettingsSchema, readOpenSettings, type DispatchSettings } from "./settings";
 import { assertPlanDispatch, PlanStore, syncPlanSummary } from "./plan";
 import { formatLessons, LessonStore } from "./lessons";
+import { ProfileUsageStore } from "./usage";
 
 export function createProfileDispatchTool(
   readSettings: () => Promise<DispatchSettings> = async () => dispatchSettingsSchema.parse({}),
@@ -16,6 +17,7 @@ export function createProfileDispatchTool(
   concurrencyGuard: DispatchConcurrencyGuard = dispatchConcurrencyGuard,
   plans: PlanStore = new PlanStore(),
   lessons: LessonStore = new LessonStore(),
+  usage: ProfileUsageStore = new ProfileUsageStore(),
 ) {
   return defineAgentTool({
     name: "create_agent_from_profile",
@@ -29,6 +31,7 @@ export function createProfileDispatchTool(
         return await concurrencyGuard.run(context.agent.id, async (created) => {
           const detached = input.detached ?? false;
           const targetWorkspaceId = input.workspaceId ?? context.agent.workspaceId;
+          let usageProject = targetWorkspaceId ?? context.agent.cwd;
           const circuitKey = `${targetWorkspaceId ?? context.agent.cwd}::${input.profileId}`;
           if (input.resetCircuitBreaker === true) circuitBreaker.reset(circuitKey);
           const settings = await readOpenSettings(readSettings);
@@ -56,6 +59,7 @@ export function createProfileDispatchTool(
               if (settings.blockWritableMainCheckout && !candidateInput.allowMainCheckout
                 && !isReadOnlyProfile(candidateInput.profileId, candidate) && targetWorkspaceId) {
                 const workspace = await context.paseo.workspaces.ref(targetWorkspaceId).refresh();
+                usageProject = workspace?.projectId || workspace?.workspaceDirectory || usageProject;
                 assertWorkspaceIsolation(candidateInput, candidate, workspace, settings);
               }
               const requestedReview = needsCrossFamilyReview(input, settings);
@@ -110,7 +114,8 @@ export function createProfileDispatchTool(
                     createdAt: new Date().toISOString(),
                     ...(input.planTaskId ? { planTaskId: input.planTaskId } : {}),
                     ...(Object.keys(overrides).length ? { overrides } : {}),
-                    ...(input.profileId === "custom" ? { customReason: input.customReason! } : {}),
+                    ...(input.profileId === "custom" ? { customReason: input.customReason!, customProvider: input.customProvider!,
+                      provider: candidate.provider, ...(candidate.model ? { model: candidate.model } : {}) } : {}),
                   },
                 },
                 labels: { ...input.labels, "profile-dispatch.profile": profileId, "profile-dispatch.dispatcher": context.agent.id },
@@ -131,27 +136,47 @@ export function createProfileDispatchTool(
             };
             let actualProfileId = input.profileId;
             let actualProfile = profile;
-            let outcome = fallbackReason ? undefined : await attempt(actualProfileId, actualProfile);
-            if (outcome && !outcome.ok) fallbackReason = outcome.error;
-            if (fallbackReason) {
-              if (!autoFallback) throw new Error(`${fallbackReason}\n未自动降级：${input.profileId === "custom" ? "custom 不自动降级" : "自动降级已关闭"}。`);
+            const failedProfileIds: string[] = [];
+            const recordUsage = async (child?: { id: string }) => {
+              if (context.signal?.aborted) return;
               try {
-                if (context.signal?.aborted) throw new Error("派发已取消。");
-                const fallback = resolveFallbackProfile(input.profileId, profile, settings, daemonConfig);
-                circuitBreaker.assertAllowed(`${targetWorkspaceId ?? context.agent.cwd}::${fallback.profileId}`, fallback.profileId, settings, daemonConfig);
-                await validateTarget({ ...input, profileId: fallback.profileId }, fallback.profile);
-                buildLaunch(fallback.profileId, fallback.profile, input.initialPrompt, daemonConfig);
-                actualProfileId = fallback.profileId; actualProfile = fallback.profile;
-              } catch (error) {
-                throw new Error(`${fallbackReason}\n未自动降级：${error instanceof Error ? error.message : String(error)}`);
+                await usage.record({ requestedProfileId: input.profileId, failedProfileIds, project: usageProject,
+                  ...(child ? { agentId: child.id, actualProfileId, fallbackUsed: actualProfileId !== input.profileId,
+                    ...(input.profileId === "custom" ? { customProvider: input.customProvider } : {}) } : {}) });
+              } catch (error) { console.warn("[paseo-profile-dispatch] 使用统计记录失败，继续派发", error); }
+            };
+            // 统计整个请求一次；前置拒绝未进入此阶段，取消也不会落盘。
+            let outcome: Awaited<ReturnType<typeof attempt>> | undefined;
+            try {
+              outcome = fallbackReason ? undefined : await attempt(actualProfileId, actualProfile);
+              if (outcome && !outcome.ok) { fallbackReason = outcome.error; failedProfileIds.push(actualProfileId); }
+              if (fallbackReason) {
+                if (!autoFallback) throw new Error(`${fallbackReason}\n未自动降级：${input.profileId === "custom" ? "custom 不自动降级" : "自动降级已关闭"}。`);
+                try {
+                  if (context.signal?.aborted) throw new Error("派发已取消。");
+                  const fallback = resolveFallbackProfile(input.profileId, profile, settings, daemonConfig);
+                  circuitBreaker.assertAllowed(`${targetWorkspaceId ?? context.agent.cwd}::${fallback.profileId}`, fallback.profileId, settings, daemonConfig);
+                  await validateTarget({ ...input, profileId: fallback.profileId }, fallback.profile);
+                  buildLaunch(fallback.profileId, fallback.profile, input.initialPrompt, daemonConfig);
+                  actualProfileId = fallback.profileId; actualProfile = fallback.profile;
+                } catch (error) {
+                  throw new Error(`${fallbackReason}\n未自动降级：${error instanceof Error ? error.message : String(error)}`);
+                }
+                const auditReason = fallbackReason.split("\n")[0] || fallbackReason;
+                outcome = await attempt(actualProfileId, actualProfile, auditReason);
+                if (!outcome.ok) {
+                  failedProfileIds.push(actualProfileId);
+                  throw new Error(`主 Profile ${input.profileId} 失败：${fallbackReason}\n备选 Profile ${actualProfileId} 创建失败：${outcome.error}\n仅允许单跳降级，不再尝试其他 Profile。`);
+                }
+                fallbackReason = auditReason;
               }
-              const auditReason = fallbackReason.split("\n")[0] || fallbackReason;
-              outcome = await attempt(actualProfileId, actualProfile, auditReason);
-              if (!outcome.ok) throw new Error(`主 Profile ${input.profileId} 失败：${fallbackReason}\n备选 Profile ${actualProfileId} 创建失败：${outcome.error}\n仅允许单跳降级，不再尝试其他 Profile。`);
-              fallbackReason = auditReason;
+            } catch (error) {
+              if (failedProfileIds.length) await recordUsage();
+              throw error;
             }
             if (!outcome?.ok) throw new Error("派发未创建 Agent。");
             const { child, options, launch: { acpSystemPromptInjected }, lessonsInjectedCount } = outcome;
+            await recordUsage(child);
             created.set(child.id, { id: child.id, provider: actualProfile.provider, title: input.title,
               labels: options.labels, status: child.status ?? "initializing", workspaceId: child.workspaceId ?? targetWorkspaceId ?? undefined,
               currentModeId: actualProfile.modeId, options: actualProfile.options });
