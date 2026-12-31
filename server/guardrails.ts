@@ -93,6 +93,19 @@ export function isReadOnlyProfile(profileId: string, profile: ResolvedProfile): 
     || profileId.startsWith("advisor-");
 }
 
+export function resolveFallbackProfile(
+  requestedProfileId: string, requestedProfile: ResolvedProfile, settings: DispatchSettings, daemonConfig: ProfileConfig,
+): { profileId: string; profile: ResolvedProfile } {
+  const profileId = settings.fallbackProfiles[requestedProfileId];
+  if (!profileId) throw new Error(`未配置 ${requestedProfileId} 的 fallbackProfiles。`);
+  if (profileId === requestedProfileId || profileId === "custom") throw new Error("降级 Profile 必须是不同的具名 Profile，仅允许单跳降级。");
+  const profile = resolveProfile({ profileId, title: "降级", initialPrompt: "降级" }, daemonConfig);
+  if (isReadOnlyProfile(requestedProfileId, requestedProfile) !== isReadOnlyProfile(profileId, profile)) {
+    throw new Error(`降级 Profile ${profileId} 与 ${requestedProfileId} 权限性质不同，禁止只读与可写之间切换。`);
+  }
+  return { profileId, profile };
+}
+
 export function assertWorkspaceIsolation(
   input: DispatchInput,
   profile: ResolvedProfile,
@@ -154,9 +167,9 @@ export function selectReviewedWorker(
 
 export function assertCrossModelFamily(
   input: DispatchInput, profile: ResolvedProfile, worker: GuardrailAgent | undefined,
-  daemonConfig: ProfileConfig, settings: DispatchSettings,
+  daemonConfig: ProfileConfig, settings: DispatchSettings, forceReview = false,
 ): void {
-  if (!needsCrossFamilyReview(input, settings) || !worker) return;
+  if ((!needsCrossFamilyReview(input, settings) && !forceReview) || !worker) return;
   const reviewerFamily = detectModelFamily(profile.provider, profile.model);
   const workerFamily = detectModelFamily(worker.provider, worker.model);
   if (!reviewerFamily || !workerFamily || reviewerFamily !== workerFamily) return;

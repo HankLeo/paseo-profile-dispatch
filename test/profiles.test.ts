@@ -15,22 +15,39 @@ const profile = {
 };
 const config = { agentProfiles: [profile], providers: {} };
 
+test("autoFallback 严格布尔，lessons 追加系统提示末尾并随 ACP 前置", () => {
+  assert.equal(dispatchInputSchema.safeParse({ ...input, autoFallback: false }).success, true);
+  assert.equal(dispatchInputSchema.safeParse({ ...input, autoFallback: "true" }).success, false);
+  const lessons = '<local-ade-lessons source="local-history">\n- [host] use npm ci\n</local-ade-lessons>';
+  for (const provider of ["magent", "codex"]) {
+    const resolved = { provider, systemPrompt: "base" };
+    const launch = buildLaunch("worker", resolved, "task", config, lessons);
+    assert.equal(launch.config.systemPrompt, `base\n\n${lessons}`);
+    if (provider === "magent") assert.match(launch.prompt, /base.*local-ade-lessons.*task/s);
+    else assert.equal(launch.prompt, "task");
+    assert.equal(resolved.systemPrompt, "base");
+    assert.equal(buildLaunch("worker", { provider }, "task", config, lessons).config.systemPrompt, lessons);
+  }
+});
+
 test("host 护栏设置完整默认值、关闭开关和校验边界，允许旧额外字段", () => {
   assert.deepEqual(settings, {
     disableTopLevelMagentSubagents: false, blockedModelPrefixes: ["restricted-vendor/", "quota-proxy/"],
     maxActiveWorkers: 4, blockWritableMainCheckout: true, enforceCrossFamilyReview: true,
-    requirePlanForMultiWorker: true,
+    requirePlanForMultiWorker: true, injectLessons: true, enableAutoFallback: true,
     circuitBreakerThreshold: 3, circuitBreakerCooldownMs: 600000, fallbackProfiles: { "deep-coder": "fast-coder" },
   });
   assert.deepEqual(dispatchSettingsSchema.parse({ legacyField: true }), settings);
   const disabled = { blockedModelPrefixes: [], maxActiveWorkers: 0, blockWritableMainCheckout: false,
-    enforceCrossFamilyReview: false, requirePlanForMultiWorker: false, circuitBreakerThreshold: 0, circuitBreakerCooldownMs: 1000, fallbackProfiles: {} };
+    enforceCrossFamilyReview: false, requirePlanForMultiWorker: false, injectLessons: false, enableAutoFallback: false,
+    circuitBreakerThreshold: 0, circuitBreakerCooldownMs: 1000, fallbackProfiles: {} };
   assert.deepEqual(dispatchSettingsSchema.parse(disabled), { ...settings, ...disabled });
   for (const patch of [{ blockedModelPrefixes: [""] }, { blockedModelPrefixes: "quota-proxy/" },
     { blockedModelPrefixes: ["   "] }, { blockedModelPrefixes: [" / "] }, { blockedModelPrefixes: ["///"] }, { blockedModelPrefixes: ["/ /"] },
     { maxActiveWorkers: -1 }, { maxActiveWorkers: 1.5 }, { circuitBreakerThreshold: -1 },
     { circuitBreakerThreshold: 1.5 }, { circuitBreakerCooldownMs: 999 }, { circuitBreakerCooldownMs: 1000.5 },
-    { fallbackProfiles: { coder: 1 } }, { blockWritableMainCheckout: "true" }, { enforceCrossFamilyReview: 1 }, { requirePlanForMultiWorker: "true" }]) {
+    { fallbackProfiles: { coder: 1 } }, { blockWritableMainCheckout: "true" }, { enforceCrossFamilyReview: 1 }, { requirePlanForMultiWorker: "true" },
+    { injectLessons: "true" }, { enableAutoFallback: 1 }]) {
     assert.equal(dispatchSettingsSchema.safeParse(patch).success, false);
   }
   assert.deepEqual(dispatchSettingsSchema.parse({ blockedModelPrefixes: [" quota-proxy/ "] }).blockedModelPrefixes, ["quota-proxy/"]);

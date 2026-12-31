@@ -31,6 +31,7 @@ export const dispatchInputSchema = z.strictObject({
   resetCircuitBreaker: z.boolean().optional().describe(
     "排查创建失败后设 true，重置当前 workspace/cwd 与 Profile 的熔断状态。",
   ),
+  autoFallback: z.boolean().optional().describe("创建失败或已熔断时仅单跳切换同权降级 Profile；默认跟随 host enableAutoFallback，false 显式关闭。"),
 });
 
 export type DispatchInput = z.output<typeof dispatchInputSchema>;
@@ -120,7 +121,8 @@ export function isAcpProvider(provider: string, daemonConfig: ProfileConfig): bo
   return providerInheritanceChain(provider, daemonConfig).some((ancestor) => ["acp", "magent", "dsh"].includes(ancestor));
 }
 
-export function buildLaunch(profileId: string, profile: ResolvedProfile, initialPrompt: string, daemonConfig: ProfileConfig) {
+export function buildLaunch(profileId: string, profile: ResolvedProfile, initialPrompt: string, daemonConfig: ProfileConfig, lessonsPrompt = "") {
+  if (lessonsPrompt) profile = { ...profile, systemPrompt: [profile.systemPrompt, lessonsPrompt].filter(Boolean).join("\n\n") };
   const acpSystemPromptInjected = isAcpProvider(profile.provider, daemonConfig) && Boolean(profile.systemPrompt?.trim());
   const escapedId = profileId.replace(/&/g, "&amp;").replace(/"/g, "&quot;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
   const prompt = acpSystemPromptInjected

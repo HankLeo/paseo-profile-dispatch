@@ -2,7 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { chmod, mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
-import { defineAgentTool } from "@getpaseo/plugin/server";
+import { defineAgentTool, type AgentToolContext } from "@getpaseo/plugin/server";
 import { z } from "zod";
 
 const nonempty = z.string().trim().min(1);
@@ -108,6 +108,42 @@ export function openBlockingFeedback(plan: Plan) {
   return plan.feedback.filter((feedback) => feedback.status === "open" && feedback.severity !== "minor");
 }
 
+export const planSummaryKey = "profileDispatch.planSummary";
+
+export function planSummary(plan: Plan) {
+  const summary = { title: [...plan.title].slice(0, 80).join(""), total: plan.tasks.length,
+    done: plan.tasks.filter((task) => task.status === "done").length,
+    ready: plan.tasks.filter((task) => task.status === "ready").length,
+    running: plan.tasks.filter((task) => task.status === "running").length,
+    failed: plan.tasks.filter((task) => task.status === "failed").length,
+    openBlocking: openBlockingFeedback(plan).length, updatedAt: new Date().toISOString() };
+  // UTF-8 和 JSON 转义也计入预算，中文标题可能需少于 80 字符。
+  const title = [...summary.title];
+  while (Buffer.byteLength(JSON.stringify(summary)) >= 200 && title.length) {
+    title.pop(); summary.title = title.join("");
+  }
+  return summary;
+}
+
+export async function syncPlanSummary(
+  context: Pick<AgentToolContext, "paseo">, workspaceId: string, plan: Plan | null,
+): Promise<void> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const write = context.paseo.workspaces.ref(workspaceId).setMetadata({ [planSummaryKey]: plan ? planSummary(plan) : null });
+    void Promise.resolve(write).catch(() => {});
+    await Promise.race([
+      write,
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => reject(new Error("Workspace Plan 摘要同步超时（2s）")), 2_000);
+        timer.unref?.();
+      }),
+    ]);
+  } catch (error) { console.warn("[paseo-profile-dispatch] Workspace Plan 摘要同步失败，继续执行", error); } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 export function planView(plan: Plan) {
   return { ...plan, exists: true, readyTaskIds: plan.tasks.filter((task) => task.status === "ready").map((task) => task.id),
     openBlockingFeedback: openBlockingFeedback(plan), incompleteTaskIds: plan.tasks.filter((task) => task.status !== "done").map((task) => task.id) };
@@ -156,7 +192,10 @@ export function createManagePlanTool(store = new PlanStore()) {
         input = planInputSchema.parse(input);
         const workspaceId = nonempty.parse(input.workspaceId ?? context.agent.workspaceId);
         if (input.action === "clear") {
-          await store.clear(workspaceId);
+          await store.withLock(workspaceId, async () => {
+            await rm(store.path(workspaceId), { force: true });
+            await syncPlanSummary(context, workspaceId, null);
+          });
           return { structuredContent: { action: "clear", workspaceId }, text: "Plan 已清理。" };
         }
         return await store.withLock(workspaceId, async () => {
@@ -175,6 +214,7 @@ export function createManagePlanTool(store = new PlanStore()) {
             if (!workspace) throw new Error(`目标 workspace ${workspaceId} 不存在，无法 init Plan；请确认 workspaceId。`);
             plan = { version: 1, workspaceId, title: input.title, tasks, feedback: [], nextFeedbackId: 1 };
             await store.write(plan);
+            await syncPlanSummary(context, workspaceId, plan);
             return { structuredContent: planView(plan), text: JSON.stringify(planView(plan), null, 2) };
           }
           if (!plan) throw new Error("目标 workspace 尚无 Plan，请先 init。");
@@ -240,6 +280,7 @@ export function createManagePlanTool(store = new PlanStore()) {
             extra = { feedback, openBlockingCount };
           }
           await store.write(plan);
+          await syncPlanSummary(context, workspaceId, plan);
           const result = { ...planView(plan), ...extra, warnings };
           return { structuredContent: result, text: JSON.stringify(result, null, 2) };
         });

@@ -4,14 +4,16 @@ import { createWorkspaceCheckpointTool } from "./server/checkpoint";
 import { createManagePlanTool, openBlockingFeedback, PlanStore } from "./server/plan";
 import { isWorker, prepareAgentOpen } from "./server/opening";
 import { dispatchSettings, readDispatchSettings, readOpenSettings } from "./server/settings";
+import { createManageLessonsTool, LessonStore } from "./server/lessons";
 
-export function createPluginContribution(options?: { plans?: PlanStore }): PluginServerContribution {
+export function createPluginContribution(options?: { plans?: PlanStore; lessons?: LessonStore }): PluginServerContribution {
   return (server) => {
     const plans = options?.plans ?? new PlanStore();
+    const lessons = options?.lessons ?? new LessonStore();
     const settings = server.registerSettings(dispatchSettings);
     const readSettings = () => readDispatchSettings(settings);
-    const tools = [createProfileDispatchTool(readSettings, undefined, undefined, plans),
-      createManagePlanTool(plans), createWorkspaceCheckpointTool()];
+    const tools = [createProfileDispatchTool(readSettings, undefined, undefined, plans, lessons),
+      createManagePlanTool(plans), createWorkspaceCheckpointTool(), createManageLessonsTool(lessons)];
     const stopOpen = server.addHook("agent.open.before", async ({ request }) => {
       if (request.background) return;
       if (isWorker(request)) return;

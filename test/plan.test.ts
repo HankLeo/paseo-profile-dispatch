@@ -4,9 +4,11 @@ import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { AgentToolContext } from "@getpaseo/plugin/server";
-import { createManagePlanTool, defaultPlansDir, PlanStore, safeWorkspaceKey } from "../server/plan";
+import { createManagePlanTool, defaultPlansDir, planSummary, planSummaryKey, PlanStore, safeWorkspaceKey } from "../server/plan";
 
-const context = { agent: { workspaceId: "workspace" }, paseo: { workspaces: { ref: () => ({ refresh: async () => ({ id: "workspace" }) }) } } } as unknown as AgentToolContext;
+const context = { agent: { workspaceId: "workspace" }, paseo: { workspaces: { ref: () => ({
+  refresh: async () => ({ id: "workspace" }), setMetadata: async () => {},
+}) } } } as unknown as AgentToolContext;
 const tasks = [{ id: "I", title: "实现", kind: "impl" },
   { id: "V", title: "验证", kind: "verify", deps: ["I"] },
   { id: "R", title: "审查", kind: "review", deps: ["I", "V"] }];
@@ -181,4 +183,52 @@ test("wontfix 持久化、解除阻断，重新 open 恢复闭环阻断", async 
   const reopened = await h.execute({ action: "resolve_feedback", feedbackId: "FB-1", status: "open" });
   assert.equal((reopened.structuredContent as { openBlockingCount: number }).openBlockingCount, 1);
   assert.match((await h.execute({ action: "update_task", taskId: "I", status: "done" })).text!, /FB-1/);
+});
+
+test("所有 Plan 写入同步原生 metadata 统计，get 不写、clear 置 null，标题和摘要限长", async (t) => {
+  const h = await setup(t);
+  const patches: { id: string; patch: Record<string, unknown> }[] = [];
+  const patched = { ...context, paseo: { workspaces: { ref: (id: string) => ({
+    refresh: async () => ({ id }), setMetadata: async (patch: Record<string, unknown>) => { patches.push({ id, patch }); },
+  }) } } } as unknown as AgentToolContext;
+  const execute = (input: Record<string, unknown>) => h.tool.execute({ workspaceId: "target", ...input }, patched);
+  assert.equal((await execute({ action: "init", title: "任务\"😀".repeat(80), tasks })).isError, undefined);
+  const latest = () => patches.at(-1)!.patch[planSummaryKey] as ReturnType<typeof planSummary>;
+  assert.deepEqual(Object.keys(latest()), ["title", "total", "done", "ready", "running", "failed", "openBlocking", "updatedAt"]);
+  assert.equal(latest().total, 3); assert.equal(latest().ready, 1); assert.equal(latest().done, 0);
+  assert.equal(latest().running, 0); assert.equal(latest().failed, 0); assert.equal(latest().openBlocking, 0);
+  assert.ok([...latest().title].length <= 80); assert.ok(Buffer.byteLength(JSON.stringify(latest())) < 200);
+  assert.ok(!Number.isNaN(Date.parse(latest().updatedAt)));
+  await execute({ action: "update_task", taskId: "I", status: "running" }); assert.equal(latest().running, 1);
+  await execute({ action: "update_task", taskId: "I", status: "failed" }); assert.equal(latest().failed, 1);
+  await execute({ action: "update_task", taskId: "I", status: "done" });
+  assert.equal(latest().done, 1); assert.equal(latest().ready, 1); assert.equal(latest().failed, 0);
+  await execute({ action: "add_feedback", fromTaskId: "R", targetTaskId: "I", severity: "blocker", detail: "返工" });
+  assert.equal(latest().openBlocking, 1); assert.equal(latest().done, 0);
+  await execute({ action: "add_feedback", fromTaskId: "R", targetTaskId: "I", severity: "major", detail: "返工" });
+  assert.equal(latest().openBlocking, 2);
+  await execute({ action: "add_feedback", fromTaskId: "R", targetTaskId: "I", severity: "minor", detail: "建议" });
+  assert.equal(latest().openBlocking, 2);
+  await execute({ action: "resolve_feedback", feedbackId: "FB-1", status: "verified" }); assert.equal(latest().openBlocking, 1);
+  const beforeGet = patches.length; await execute({ action: "get" }); assert.equal(patches.length, beforeGet);
+  await execute({ action: "clear" }); assert.deepEqual(patches.at(-1), { id: "target", patch: { [planSummaryKey]: null } });
+  assert.equal(await h.store.read("target"), null); assert.ok(patches.every((item) => item.id === "target"));
+  const short = await h.init(); assert.equal(short.isError, undefined);
+  const summary = planSummary((await h.store.read("workspace"))!); assert.equal(summary.title, "任务图");
+});
+
+test("metadata API 缺失/抛错仅告警，所有 Plan action 仍落盘和 clear", async (t) => {
+  const h = await setup(t);
+  const warnings: unknown[] = []; t.mock.method(console, "warn", (...args: unknown[]) => { warnings.push(args); });
+  for (const setMetadata of [undefined, async () => { throw new Error("unsupported metadata"); }]) {
+    const patched = { ...context, paseo: { workspaces: { ref: () => ({ refresh: async () => ({ id: "workspace" }), setMetadata }) } } } as unknown as AgentToolContext;
+    for (const input of [{ action: "init", title: "任务图", tasks },
+      { action: "update_task", taskId: "I", status: "done" },
+      { action: "add_feedback", fromTaskId: "R", targetTaskId: "I", severity: "major", detail: "返工" },
+      { action: "resolve_feedback", feedbackId: "FB-1", status: "wontfix" }, { action: "clear" }]) {
+      assert.equal((await h.tool.execute(input, patched)).isError, undefined);
+    }
+    assert.equal(await h.store.read("workspace"), null);
+  }
+  assert.equal(warnings.length, 10);
 });

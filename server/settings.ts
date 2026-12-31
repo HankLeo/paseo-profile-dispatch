@@ -10,6 +10,8 @@ export const dispatchSettingsSchema = z.object({
   blockWritableMainCheckout: z.boolean().default(true),
   enforceCrossFamilyReview: z.boolean().default(true),
   requirePlanForMultiWorker: z.boolean().default(true),
+  injectLessons: z.boolean().default(true),
+  enableAutoFallback: z.boolean().default(true),
   circuitBreakerThreshold: z.number().int().min(0).default(3),
   circuitBreakerCooldownMs: z.number().int().min(1000).default(10 * 60 * 1000),
   fallbackProfiles: z.record(z.string(), z.string()).default({ "deep-coder": "fast-coder" }),

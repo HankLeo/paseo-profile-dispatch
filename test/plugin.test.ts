@@ -7,6 +7,7 @@ import type { AgentToolContext, PluginHookPayload, PluginHookResult, PluginServe
 import contribute, { createPluginContribution, contribute as namedContribute } from "../index.server";
 import { dispatchSettingsSchema } from "../server/settings";
 import { createManagePlanTool, PlanStore } from "../server/plan";
+import { LessonStore } from "../server/lessons";
 
 test("入口注册 host 设置与 agent.open.before 钩子，Worker 不读取设置，清理移除钩子", async () => {
   let reads = 0;
@@ -42,7 +43,7 @@ test("入口注册 host 设置与 agent.open.before 钩子，Worker 不读取设
   const opened = await open({ request });
   assert.equal(opened?.env.GROK_SUBAGENTS, "0");
   assert.equal(opened?.tools[0].name, "create_agent_from_profile");
-  assert.deepEqual(opened?.tools.map((tool) => tool.name), ["create_agent_from_profile", "manage_plan", "workspace_checkpoint"]);
+  assert.deepEqual(opened?.tools.map((tool) => tool.name), ["create_agent_from_profile", "manage_plan", "workspace_checkpoint", "manage_lessons"]);
   assert.equal(reads, 1);
   assert.equal(request.env.GROK_SUBAGENTS, "1");
   cleanup();
@@ -128,7 +129,9 @@ test("workspace 归档预检未完成/阻断反馈告警，完成闭环放行，
   const before = async () => await hooks.get("workspace.archive.before")!({ workspace: { id: "workspace" } }) as { warnings: { code: string; message: string }[] };
   const after = () => hooks.get("workspace.archive.after")!({ workspace: { id: "workspace" } });
   assert.deepEqual(await before(), { warnings: [] });
-  const context = { agent: { workspaceId: "workspace" }, paseo: { workspaces: { ref: () => ({ refresh: async () => ({ id: "workspace" }) }) } } } as unknown as AgentToolContext;
+  const context = { agent: { workspaceId: "workspace" }, paseo: { workspaces: { ref: () => ({
+    refresh: async () => ({ id: "workspace" }), setMetadata: async () => {},
+  }) } } } as unknown as AgentToolContext;
   await manage.execute({ action: "init", title: "交付", tasks: [
     { id: "I", title: "实现", kind: "impl" }, { id: "R", title: "审查", kind: "review", deps: ["I"] },
   ] }, context);
@@ -166,4 +169,40 @@ test("contribution 单参 SDK 签名，归档 Plan 读取异常/损坏返回 pla
   }
   t.mock.method(plans, "read", async () => { throw new Error("permission denied"); });
   assert.match((await before()).warnings[0].message, /permission denied/);
+});
+
+test("入口四工具共享 lessons 存储，默认派发注入经验，保留已有工具且尊重 tools capability", async (t) => {
+  const dir = await mkdtemp(join(tmpdir(), "paseo-plugin-lessons-")); t.after(() => rm(dir, { recursive: true, force: true }));
+  const lessons = new LessonStore(join(dir, "lessons")); const plans = new PlanStore(join(dir, "plans"));
+  let open!: (payload: PluginHookPayload<"agent.open.before">) => Promise<PluginHookResult<"agent.open.before">>;
+  const server = {
+    registerSettings: () => ({ read: async () => ({ status: "ready", values: dispatchSettingsSchema.parse({ maxActiveWorkers: 0 }) }) }),
+    addHook(name: string, handler: typeof open) { if (name === "agent.open.before") open = handler; return () => {}; },
+  } as unknown as PluginServerContext;
+  const cleanup = createPluginContribution({ plans, lessons })(server); t.after(cleanup);
+  const request: PluginSessionOpenRequest = {
+    agentId: "root", workspaceId: "workspace", provider: "codex", cwd: "/project", reason: "create",
+    purpose: "interactive", title: "root", background: false, labels: {}, metadata: {},
+    capabilities: { tools: true, disabledTools: [], appendSystemPrompt: true, mcpServers: true },
+    tools: [], env: {}, mcpServers: {},
+  };
+  const opened = (await open({ request }))!;
+  assert.equal(opened.tools.length, 4);
+  const existing = opened.tools[0];
+  const preserved = (await open({ request: { ...request, tools: [existing] } }))!;
+  assert.equal(preserved.tools.length, 5); assert.equal(preserved.tools[0], existing);
+  const noTools = (await open({ request: { ...request, tools: [existing], capabilities: { ...request.capabilities, tools: false } } }))!;
+  assert.deepEqual(noTools.tools, [existing]);
+  let systemPrompt: string | undefined;
+  const context = { agent: { id: "root", workspaceId: "workspace", cwd: "/project" }, paseo: {
+    config: { get: async () => ({ config: { agentProfiles: [{ id: "scout", name: "Scout", provider: "codex", modeId: "plan" }], providers: {} } }) },
+    agents: { list: async () => ({ entries: [] }) },
+    workspaces: { ref: () => ({ refresh: async () => ({ id: "workspace", projectId: "project" }),
+      agents: { create: async (options: { config: { systemPrompt?: string } }) => { systemPrompt = options.config.systemPrompt; return { id: "child" }; } },
+    }) },
+  } } as unknown as AgentToolContext;
+  assert.equal((await opened.tools[3].execute({ action: "add", scope: "project", content: "use npm ci" }, context)).isError, undefined);
+  const result = await opened.tools[0].execute({ profileId: "scout", title: "Scout", initialPrompt: "inspect" }, context);
+  assert.equal(result.isError, undefined); assert.equal((result.structuredContent as Record<string, unknown>).lessonsInjectedCount, 1);
+  assert.ok(systemPrompt!.includes("- [project] use npm ci"));
 });

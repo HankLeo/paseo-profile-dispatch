@@ -1,8 +1,8 @@
-`paseo-profile-dispatch` 是仅在 daemon 运行的 Paseo 插件，为支持插件工具的顶层 Agent 提供 `create_agent_from_profile`（按 Profile 派发）、`manage_plan`（轻量任务图与审查反馈）和 `workspace_checkpoint`（宿主 ScopeCheck 与隐藏 Git Ref 检查点）。仅使用 Node 内置模块和已有 SDK / `zod`，没有新增 npm 依赖。
+`paseo-profile-dispatch` 是仅在 daemon 运行的 Paseo 插件，为支持插件工具的顶层 Agent 提供 `create_agent_from_profile`（按 Profile 派发）、`manage_plan`（轻量任务图与审查反馈）、`workspace_checkpoint`（宿主 ScopeCheck 与隐藏 Git Ref 检查点）和 `manage_lessons`（个人本地 ADE 经验）。仅使用 Node 内置模块和已有 SDK / `zod`，没有新增 npm 依赖。
 
 每次派发通过 SDK 读取最新 daemon 配置中的 `agentProfiles` 与 provider 定义，保留 Profile 的模型、模式、思考选项、系统提示和 provider options。对直接或间接继承 ACP 的 provider（包括 `magent`、`dsh`），插件会将非空系统提示前置到本次初始任务中，同时保留配置字段；对原生支持系统提示的 provider（如 `codex`、`opencode`、`claude`）保持原始任务文本不变。
 
-插件要求 Paseo 0.22.4 或更新版本，目标 provider 需要已配置且可用。工具仅操作当前宿主机，可指定已有 workspace，省略时使用父 Agent 的 workspace；派发没有 workspace 时使用父 Agent 的工作目录。经插件派发的 Worker（包括 detached Worker）以及 background 会话完全不注入这三个工具，且插件不修改 Worker 的原生子代理环境。
+插件要求 Paseo 0.22.4 或更新版本，目标 provider 需要已配置且可用。工具仅操作当前宿主机，可指定已有 workspace，省略时使用父 Agent 的 workspace；派发没有 workspace 时使用父 Agent 的工作目录。经插件派发的 Worker（包括 detached Worker）以及 background 会话完全不注入这四个工具，且插件不修改 Worker 的原生子代理环境。
 
 host 设置文档 `dispatch` 使用带默认值的对象 schema，兼容旧配置中的额外字段；三台 Paseo host（本机 Mac、线上 8C16G 沙箱、Hank's MacBook Pro）各自读取本机设置和 Profile，无需修改已有 Profile 的模型、权限或 provider options。
 
@@ -14,9 +14,11 @@ host 设置文档 `dispatch` 使用带默认值的对象 schema，兼容旧配�
 | `blockWritableMainCheckout` | `true` | 阻止在 `checkout`/`local_checkout` 派发可写 Profile，不依赖 projectKind。 |
 | `enforceCrossFamilyReview` | `true` | 审查/顾问与被审编码 Worker 必须使用不同已识别模型家族。 |
 | `requirePlanForMultiWorker` | `true` | 目标 workspace 已有未归档可写编码 Worker 时再次派发要求 Plan；首个 Worker 和没有编码 Worker 的纯只读侦察扇出放行。 |
+| `injectLessons` | `true` | 派发自动注入未过期、匹配实际 Profile 的项目与 host 经验。 |
+| `enableAutoFallback` | `true` | 具名 Profile 创建失败或已熔断时，最多单跳切换同权降级 Profile。 |
 | `circuitBreakerThreshold` | `3` | 非负整数；连续创建失败达到阈值后熔断，`0` 关闭。 |
 | `circuitBreakerCooldownMs` | `600000`（10 分钟） | 整数且至少 `1000`；熔断冷却期。 |
-| `fallbackProfiles` | `{ "deep-coder": "fast-coder" }` | Profile ID 到降级 Profile ID 的映射；仅建议切换，不自动创建降级 Agent。 |
+| `fallbackProfiles` | `{ "deep-coder": "fast-coder" }` | Profile ID 到降级 Profile ID 的映射；自动降级须通过同权、备选熔断、隔离和跨家族校验。 |
 
 工具使用严格入参 schema，拒绝未知字段。基础入参为非空 `profileId`、1–60 字符的 `title`、非空 `initialPrompt`，可选非空 `workspaceId`、布尔 `detached` 与字符串业务 `labels`。用户标签不能覆盖 `paseo.*` 系统标签。
 
@@ -29,10 +31,11 @@ host 设置文档 `dispatch` 使用带默认值的对象 schema，兼容旧配�
 | `reviewingAgentId?: string` | 非空的被审编码 Worker ID；优先精确查询，找不到或读取失败明确报错。 |
 | `allowSameModelFamily?: boolean` | 确需同源审查时设为 `true`，跳过跨家族检查。 |
 | `resetCircuitBreaker?: boolean` | 设为 `true`，在派发检查前重置当前 scope 与 Profile 的失败记录。 |
+| `autoFallback?: boolean` | 未传时跟随 host `enableAutoFallback`，`false` 关闭本次降级，`true` 显式开启；`custom` 永不自动降级。 |
 | `planTaskId?: string` | 已有 Plan 时必填；任务须为 `ready` 或 `failed` 且依赖全部 `done`，成功创建后置 `running`、`attempt += 1`、写入 `agentId` 与 `ownerProfile`。 |
 | `skipPlan?: boolean` | 显式跳过 Plan 关联及多 Worker 约束，写入 `metadata.profileDispatch.overrides`；`true` 时不能同时传 `planTaskId`。无 Plan 时传 `planTaskId` 也明确拒绝。 |
 
-Agent 创建前执行五项硬护栏。设置与 Profile/额度解析后先检查熔断，再进行列表、workspace 和审查目标查询，熔断时避免额外 SDK 网络请求：
+Agent 创建前执行五项硬护栏。设置与 Profile/额度解析后先检查熔断；禁用自动降级时熔断直接拒绝，启用时仍检查前置护栏并校验备选：
 
 1. **稀缺额度**：仅检查未显式授权的 `custom`。同时匹配原始 `customProvider`、解析后的 `provider/model`、模型名、DSH JSON 数组中的每个字符串，以及 provider 的所有 `extends` 祖先（兼容 raw/SDK 配置并防环）；按大小写不敏感的路径段或子串匹配限制前缀，非法 JSON 仍检查原始字符串。具名 Profile 保持 host 已配置的额度选择。
 2. **活跃 Worker 上限**：所有派发（含 `detached`）查询 `initializing`/`running` 且未归档的 Agent，按父级标签或 `profile-dispatch.dispatcher` 等于当前派发者 ID 二次过滤并按 ID 去重。数量达到上限时拒绝创建，列出每个活跃 Worker 的 ID、标题、Profile、状态；列表 `hasMore` 为 true 时保守按达到上限拦截，提示等待完成或清理。同派发者跨工具实例的调用按父 Agent ID 串行执行，本批次成功创建但 SDK 列表尚未反映的 Worker 也占用名额，防止并发调用突破上限；其他派发者使用独立队列，批次结束清理临时名额。
@@ -41,6 +44,14 @@ Agent 创建前执行五项硬护栏。设置与 Profile/额度解析后先检�
 5. **连续创建失败熔断**：所有工具实例共享进程内状态，按 `<workspaceId 或父 Agent cwd>::<profileId>` 隔离。只有实际 `agents.create` 抛错且调用未被用户中断（signal 未 aborted）才递增，前置参数、护栏或配置检查失败不计入；创建成功清零。达到阈值且仍在冷却期时不调用创建，返回次数、最近报错和剩余冷却秒数；冷却到期自动清零并允许重试。失败和熔断错误均按映射建议降级 Profile，存在时附名称与 notes 摘要，并提示排查后使用 `resetCircuitBreaker`。进程重启清空状态。
 
 `create_agent_from_profile` 仅负责按 Profile 创建 Agent（默认绑定父级 `parent`，`detached: true` 时创建独立 Agent），不注册插件自研回调，返回结果中 `subscribed` 为 `false`。创建完成后如需接收完成、异常、权限请求或关闭通知，由父 Agent 调用 Paseo 原生 `subscribe_agent` 建立持久化订阅，其余生命周期、通知投递与结果读取均沿用 Paseo 原生逻辑。
+
+创建期自动降级仅处理具名主 Profile 已在冷却期（未 reset）或实际 `agents.create` 抛错且 signal 未 aborted；参数、额度、并发、隔离、Plan 和跨家族前置错误均不触发。备选必须在本次刷新配置中存在、不同于主 Profile 且同为只读或同为可写，并未熔断；重新检查主 checkout 隔离及跨家族审查（保留原角色的审查要求）。仅尝试一次，不沿备选映射继续接力。成功使用备选全部配置与匹配经验，标签及 Plan `ownerProfile` 写实际 ID；返回和 `metadata.profileDispatch` 含 `fallbackUsed: true`、`requestedProfileId`、`fallbackReason`。校验失败保留原始报错并说明未降级原因，双创建失败分别记录熔断并返回两次错误。
+
+`manage_lessons` 仅存个人本地 ADE 对仓库或当前 host 的协作偏好与环境避坑，由顶层主 Agent 维护，不进入团队仓库、不修改 `CLAUDE.md`。严格入参支持 `add/list/update/remove/compact`：写操作指定 `scope: project/host`，`list` 默认 `all` 并支持 `profileId` 与 `includeExpired`（默认 false）。项目键优先 `projectKey`，否则刷新 `workspaceId`（默认当前 workspace）取 `projectId`、`workspaceDirectory`，最后用 cwd；文件键使用安全前缀与 SHA-256 短哈希，host 键固定为 `host`。数据在 `$PASEO_HOME/plugin-data/paseo-profile-dispatch/lessons/<scope-key>.json`，复用 Plan 的 home 展开，目录 `0700`、文件 `0600`，临时文件加 rename 原子落盘与跨 store 的 scope 进程内锁。
+
+经验为 version 1 JSON，包含 `lessons` 与永不复用的 `nextLessonId`。每项含 `L-N`、trim 后 1–160 字符 content、默认 `["all"]` 的 profiles、可选 tags、创建/更新时间和过期时间；TTL 默认 60 天，可设 1–365 天。add 先清过期，忽略首尾和连续空白的重复文本更新原项 profiles/tags/TTL；单作用域最多 15 条，超限提示 compact/remove。update 按 scope 与 lessonId 更新 content/profiles/tags/ttlDays，remove 删除指定项；compact 无 LLM，清过期、按归一化文本保留较新项并合并 profiles、按 updatedAt 保留最多 15 条，返回 removedExpired/mergedDuplicates/remaining。
+
+派发默认读取项目及 host 未过期且 profiles 含 all 或实际 profileId 的经验，项目优先，同级 updatedAt 降序，最多 8 条且整个格式化块 ≤1200 字符，按整条截断。以 `<local-ade-lessons source="local-history">` 包裹并声明本轮指令和代码事实优先，内容转义边界；追加 Worker 系统提示尾部，ACP 随系统提示前置到 initialPrompt。读取异常仅告警，返回 `lessonsInjectedCount`（含 0）；关闭 injectLessons 可停用。
 
 所有 Worker（含 detached）写入 `profile-dispatch.profile` 与 `profile-dispatch.dispatcher` 标签，均覆盖用户同名标签，派发者 ID 不可伪造。启用的逃生开关写入 `metadata.profileDispatch.overrides`（仅 true 项，无开启项时省略）；插件不修改 daemon 的 Profile 或 provider 配置。会话打开和每次派发均读取最新 host 设置；读取失败、无效或超过 2 秒会记录告警并使用完整默认设置。`createProfileDispatchTool()` 零参调用仍兼容，使用默认设置。
 
@@ -56,6 +67,8 @@ Agent 创建前执行五项硬护栏。设置与 Profile/额度解析后先检�
 | `clear` | 幂等删除该 workspace 的 Plan。 |
 
 Plan 使用 `version: 1` JSON，存于 `$PASEO_HOME/plugin-data/paseo-profile-dispatch/plans/<safeWorkspaceId>.json`。`PASEO_HOME` 支持 `~` 与 `~/`，默认 `~/.paseo`；安全文件名带 workspace ID hash 避免规范化碰撞，目录权限 `0700`、文件 `0600`。临时文件加 rename 原子落盘，按 workspace 的进程内串行锁覆盖更新及派发校验/创建/回写，重启保留数据。派发成功但 Plan 回写失败只返回/记录告警，保留已创建 Agent 的真实结果。
+
+init/update_task/add_feedback/resolve_feedback 成功落盘及派发成功回写 running 后，通过 Workspace 原生 `setMetadata` 同步 `metadata["profileDispatch.planSummary"]`，供 paseo-kanban 跨 Host 直接读取。摘要含 title/total/done/ready/running/failed/openBlocking/updatedAt，openBlocking 仅计 open blocker 与 major；标题最多 80 字符，并按 UTF-8 JSON 总体积 <200 字节进一步裁剪。clear 在同一 workspace 锁内清文件并将该 key 设 null。宿主缺少或不支持 setMetadata、同步异常均仅告警，不影响工具或已创建 Agent，无消息中转及新增回调。
 
 已有 Plan 且未传 `skipPlan: true` 时，所有 Profile 均需 `planTaskId`；缺失会列出 ready 任务，pending/running/done 或未完成依赖会拒绝派发。没有 Plan 时，多 Worker 约束仅在目标 workspace 已存在未归档、非父级、非只读、非 verifier 的编码 Worker 时触发（包括 detached、idle 编码 Worker）；纯只读 scout/advisor 侦察在没有编码 Worker 时可并行派发。Plan 回写不代替订阅或完成判定：主 Agent 仍须原生 `subscribe_agent`，读取结果后用 `update_task`/反馈工具推进闭环。
 
