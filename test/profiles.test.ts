@@ -32,7 +32,7 @@ test("autoFallback 严格布尔，lessons 追加系统提示末尾并随 ACP 前
 
 test("host 护栏设置完整默认值、关闭开关和校验边界，允许旧额外字段", () => {
   assert.deepEqual(settings, {
-    disableTopLevelMagentSubagents: false, blockedModelPrefixes: ["restricted-vendor/", "quota-proxy/"],
+    disableTopLevelMagentSubagents: false, blockedModelPrefixes: [],
     maxActiveWorkers: 4, blockWritableMainCheckout: true, enforceCrossFamilyReview: true,
     requirePlanForMultiWorker: true, injectLessons: true, enableAutoFallback: true,
     circuitBreakerThreshold: 3, circuitBreakerCooldownMs: 600000, fallbackProfiles: { "deep-coder": "fast-coder" },
@@ -54,29 +54,30 @@ test("host 护栏设置完整默认值、关闭开关和校验边界，允许旧
 });
 
 test("稀缺额度大小写、路径段、子串、DSH JSON 与非法 JSON 均拦截，具名和显式授权豁免", () => {
+  const quotaSettings = { ...settings, blockedModelPrefixes: ["restricted-vendor/", "quota-proxy/"] };
   const custom = { ...input, profileId: "custom", customReason: "任务", customProvider: "codex/gpt" };
   const resolved = { provider: "codex", model: "gpt" };
   for (const customProvider of ["RESTRICTED-VENDOR/gpt", "codex/vendor/Quota-Proxy/gpt", "codex/quota-proxy",
     "codex/prefix-quota-proxy/gpt"]) {
-    assert.throws(() => assertQuotaAllowed({ ...custom, customProvider }, resolved, settings), /用户明确授权.*allowBlockedQuotaPrefix: true.*customReason/);
+    assert.throws(() => assertQuotaAllowed({ ...custom, customProvider }, resolved, quotaSettings), /用户明确授权.*allowBlockedQuotaPrefix: true.*customReason/);
   }
   for (const model of ['["gpt", "Restricted-Vendor/gpt"]', '["quota-proxy', 'vendor/QUOTA-PROXY/gpt',
     String.raw`["gpt", "quota-proxy\u002fgpt", 12]`]) {
-    assert.throws(() => assertQuotaAllowed(custom, { provider: "dsh", model }, settings), /受限额度/);
+    assert.throws(() => assertQuotaAllowed(custom, { provider: "dsh", model }, quotaSettings), /受限额度/);
   }
-  assert.throws(() => assertQuotaAllowed(custom, { provider: "quota-proxy", model: "gpt" }, settings), /quota-proxy/);
+  assert.throws(() => assertQuotaAllowed(custom, { provider: "quota-proxy", model: "gpt" }, quotaSettings), /quota-proxy/);
   for (const patch of [{ allowBlockedQuotaPrefix: true }, { profileId: "deep-coder" }]) {
-    assert.doesNotThrow(() => assertQuotaAllowed({ ...custom, ...patch }, { provider: "codex", model: "quota-proxy/gpt" }, settings));
+    assert.doesNotThrow(() => assertQuotaAllowed({ ...custom, ...patch }, { provider: "codex", model: "quota-proxy/gpt" }, quotaSettings));
   }
   for (const model of [undefined, "gpt", '["deepseek", 1]', '["gpt', "quota-proxyish/gpt"]) {
-    assert.doesNotThrow(() => assertQuotaAllowed(custom, { provider: "dsh", model }, settings));
+    assert.doesNotThrow(() => assertQuotaAllowed(custom, { provider: "dsh", model }, quotaSettings));
   }
-  assert.doesNotThrow(() => assertQuotaAllowed(custom, { provider: "quota-proxy" }, { ...settings, blockedModelPrefixes: [] }));
+  assert.doesNotThrow(() => assertQuotaAllowed(custom, { provider: "quota-proxy" }, settings));
   assert.throws(() => assertQuotaAllowed(custom, { provider: "codex", model: "vendor/limited/gpt" },
     { ...settings, blockedModelPrefixes: ["LIMITED/"] }), /LIMITED/);
 });
 
-test("只读按模式、sandbox 或角色识别，线上 advisor-gpt full-access 仍豁免", () => {
+test("只读按模式、sandbox 或角色识别，容器沙箱 advisor-gpt full-access 仍豁免", () => {
   for (const modeId of ["plan", "PLAN", "Read-Only", "READONLY", "READ_ONLY"]) {
     assert.equal(isReadOnlyProfile("custom", { provider: "codex", modeId }), true);
   }
@@ -90,18 +91,19 @@ test("只读按模式、sandbox 或角色识别，线上 advisor-gpt full-access
 });
 
 test("额度继承链兼容 raw/SDK/混合结构、防环与无效 extends，授权和具名仍豁免", () => {
+  const quotaSettings = { ...settings, blockedModelPrefixes: ["restricted-vendor/", "quota-proxy/"] };
   const custom = { ...input, profileId: "custom", customProvider: "child/gpt", customReason: "任务" };
   const resolved = { provider: "child", model: "gpt" };
   const mixed = { ...config, agents: { providers: { child: { extends: "middle" } } },
-    providers: { middle: { extends: "quota-proxy" }, quota-proxy: { extends: "child" } } };
+    providers: { middle: { extends: "quota-proxy" }, "quota-proxy": { extends: "child" } } };
   assert.deepEqual(providerInheritanceChain("child", mixed), ["child", "middle", "quota-proxy"]);
   for (const daemon of [mixed,
     { ...config, providers: { child: { extends: "middle" }, middle: { extends: "Restricted-Vendor" } } },
     { ...config, agents: { providers: { child: { extends: " QUOTA-PROXY " } } } },
   ]) {
-    assert.throws(() => assertQuotaAllowed(custom, resolved, settings, daemon), /受限额度/);
-    assert.doesNotThrow(() => assertQuotaAllowed({ ...custom, allowBlockedQuotaPrefix: true }, resolved, settings, daemon));
-    assert.doesNotThrow(() => assertQuotaAllowed({ ...custom, profileId: "deep-coder" }, resolved, settings, daemon));
+    assert.throws(() => assertQuotaAllowed(custom, resolved, quotaSettings, daemon), /受限额度/);
+    assert.doesNotThrow(() => assertQuotaAllowed({ ...custom, allowBlockedQuotaPrefix: true }, resolved, quotaSettings, daemon));
+    assert.doesNotThrow(() => assertQuotaAllowed({ ...custom, profileId: "deep-coder" }, resolved, quotaSettings, daemon));
   }
   const invalidProviders: Record<string, { extends: unknown }>[] = [
     { child: { extends: "child" } }, { child: { extends: "middle" }, middle: { extends: "child" } },

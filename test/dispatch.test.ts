@@ -256,6 +256,7 @@ function worker(id: string, patch: Partial<GuardrailAgent> = {}): GuardrailAgent
 
 test("额度护栏在任何 SDK 列表或创建前拦截 custom，具名额度 Profile 放行", async () => {
   const h = harness();
+  h.setSettings({ blockedModelPrefixes: ["restricted-vendor/", "quota-proxy/"] });
   const custom = { ...input, profileId: "custom", customReason: "任务", customProvider: "codex/vendor/QUOTA-PROXY/gpt" };
   for (const allowBlockedQuotaPrefix of [undefined, false]) {
     const result = await h.tool.execute({ ...custom, allowBlockedQuotaPrefix }, h.context);
@@ -496,6 +497,7 @@ test("前置参数、quota、并发、workspace、跨家族或配置失败均不
   h.setProfiles([{ ...coder, options: { invalid: () => {} } }, advisor]);
   assert.equal((await h.tool.execute(coderInput, h.context)).isError, true);
   h.setProfiles([coder, advisor]);
+  h.setSettings({ blockedModelPrefixes: ["quota-proxy/"] });
   const custom = { ...input, profileId: "custom", customProvider: "codex/quota-proxy/gpt", customReason: "原因" };
   assert.equal((await h.tool.execute(custom, h.context)).isError, true);
   h.failCreate();
@@ -512,20 +514,23 @@ test("派发每次读取实时 host 设置；读取异常/两秒超时回退完�
   const warnings: string[] = [];
   t.mock.method(console, "warn", (message: string) => { warnings.push(message); });
   const h = harness();
-  const custom = { ...input, profileId: "custom", customProvider: "codex/quota-proxy/gpt", customReason: "原因" };
+  h.setProfiles([coder]);
+  h.setWorkspace({ projectKind: "git", workspaceKind: "checkout" });
   const tool = createProfileDispatchTool(() => new Promise(() => {}), h.breaker, h.concurrencyGuard);
-  const pending = tool.execute(custom, h.context);
+  const pending = tool.execute(coderInput, h.context);
   t.mock.timers.tick(1999);
   assert.equal(h.getCalls(), 0);
   t.mock.timers.tick(1);
   const result = await pending;
   assert.equal(result.isError, true);
-  assert.match(result.text!, /受限额度/);
+  assert.match(result.text!, /主 checkout/);
   assert.equal(warnings.length, 1);
   const failing = createProfileDispatchTool(async () => { throw new Error("IPC failed"); }, h.breaker, h.concurrencyGuard);
-  assert.match((await failing.execute(custom, h.context)).text!, /受限额度/);
+  assert.match((await failing.execute(coderInput, h.context)).text!, /主 checkout/);
   assert.equal(warnings.length, 2);
-  assert.match((await createProfileDispatchTool(undefined, h.breaker, h.concurrencyGuard).execute(custom, h.context)).text!, /受限额度/);
+  assert.match((await createProfileDispatchTool(undefined, h.breaker, h.concurrencyGuard).execute(coderInput, h.context)).text!, /主 checkout/);
+  h.setWorkspace({ projectKind: "git", workspaceKind: "worktree" });
+  const custom = { ...input, profileId: "custom", customProvider: "codex/quota-proxy/gpt", customReason: "原因" };
   h.setSettings({ blockedModelPrefixes: [] });
   assert.equal((await h.tool.execute(custom, h.context)).isError, undefined);
   h.setSettings({ blockedModelPrefixes: ["quota-proxy/"] });
@@ -709,7 +714,8 @@ test("DSH 真实两段数组模型触发跨家族校验，未知通道不会屏�
 
 test("custom provider 继承受限额度前缀，显式授权放行且不改变模型", async () => {
   const h = harness();
-  h.setProviders({ child: { extends: "middle" }, middle: { extends: "quota-proxy" }, quota-proxy: { extends: "child" } });
+  h.setSettings({ blockedModelPrefixes: ["quota-proxy/"] });
+  h.setProviders({ child: { extends: "middle" }, middle: { extends: "quota-proxy" }, "quota-proxy": { extends: "child" } });
   const custom = { ...input, profileId: "custom", customReason: "指定模型", customProvider: "child/gpt" };
   assert.match((await h.tool.execute(custom, h.context)).text!, /受限额度前缀 quota-proxy/);
   assert.equal(h.listCalls.length, 0);
@@ -1128,6 +1134,7 @@ test("实时使用统计：关闭降级的创建失败与主失败后备选护�
 
 test("实时使用统计：schema、未知 Profile、额度、并发、隔离、跨家族、Plan 及 aborted 均不计", async (t) => {
   const h = await usageHarness(t); h.setProfiles([coder, advisor]);
+  h.setSettings({ blockedModelPrefixes: ["quota-proxy/"] });
   for (const request of [{ ...coderInput, unknown: true }, { ...coderInput, profileId: "missing" },
     { ...coderInput, profileId: "custom", customProvider: "codex/quota-proxy/gpt", customReason: "task" },
     { ...coderInput, skipPlan: true, planTaskId: "I" }, { ...coderInput, planTaskId: "I" }]) {
